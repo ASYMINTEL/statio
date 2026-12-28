@@ -1,0 +1,171 @@
+#!/bin/sh
+# Adapted from net-watchdog in t3os (MIT, Copyright (c) 2026 T3 Tools Inc.).
+# Full license text: LICENSES/t3os-MIT.txt
+# Changed here: NetworkManager instead of netplan; see CREDITS.md.
+#
+# Runs every 2 minutes from a timer. It never reboots or powers off the box,
+# and it does not restart NetworkManager while an established connection to
+# this box is owned by an sshd process, so it does not cut the OpenSSH
+# session someone is using to reach it (the exact rule is at ssh_in_use).
+. "$(dirname "$(readlink -f "$0")")/name.sh"
+dir=/run/$NAME # 0700, made by RuntimeDirectory= in the unit
+state_file=$dir/net-repair
+now=${STATIO_NOW:-$(cut -d. -f1 /proc/uptime)}
+log() { logger -t "$NAME-net-repair" "$1"; }
+
+# State: "failed-ticks restarts-this-outage time-of-last-restart(0 = never)".
+# /run is empty after a boot, so no file means a fresh budget. A file we cannot
+# read or parse means we do not know what was already tried: no restarts until a
+# confirmed recovery writes a fresh one.
+known=0 n=0 actions=0 last=0
+if s=$(cat "$state_file" 2>/dev/null) &&
+  printf '%s\n' "$s" | awk '!/^(0|[1-9][0-9]*) (0|[1-9][0-9]*) (0|[1-9][0-9]*)$/ || length($0) > 30 { bad = 1 } END { exit bad || NR != 1 }'; then
+  known=1
+  read -r n actions last <<S
+$s
+S
+elif [ ! -L "$state_file" ] && [ ! -e "$state_file" ]; then
+  known=1
+fi
+save() { { echo "$n $actions $last" >"$state_file.tmp" && mv "$state_file.tmp" "$state_file"; } 2>/dev/null; }
+
+# Tailscale: absent, unknown, or the BackendState of a status call that worked.
+ts=unknown
+if ! command -v tailscale >/dev/null 2>&1; then
+  ts=absent
+elif json=$(timeout 10 tailscale status --json 2>/dev/null) &&
+  word=$(printf '%s' "$json" | python3 -I -c 'import json,re,sys
+s = json.load(sys.stdin)["BackendState"]
+sys.exit(1) if not re.fullmatch("[A-Za-z]+", s) else print(s)' 2>/dev/null); then
+  ts=$word
+fi
+# tailscaled: up, down, or unknown when systemd gives no clear answer.
+daemon=$(systemctl is-active tailscaled 2>/dev/null)
+case $?:$daemon in
+0:active) daemon=up ;;
+3:inactive | 3:failed | 4:inactive) daemon=down ;;
+*) daemon=unknown ;;
+esac
+
+# Running works. NeedsLogin and NeedsMachineAuth wait for a person, Stopped is
+# `tailscale down`, unknown may well be working: none of those is a fault a
+# restart may fix, and a restart could cut the only way in.
+case $ts in NoState | Starting) stuck=1 ;; *) stuck=0 ;; esac
+# A recovery counts only if Tailscale is positively not stuck; unknown is not.
+case $ts in Running | absent | Stopped | NeedsLogin | NeedsMachineAuth) settled=1 ;; *) settled=0 ;; esac
+may_restart_nm() { [ "$ts" != Running ] && { [ "$daemon" = down ] || [ "$ts" = absent ] || [ "$stuck" = 1 ]; }; }
+may_restart_ts() { [ "$daemon" = up ] && [ "$stuck" = 1 ]; }
+
+# Is someone connected over SSH right now? In use means: an established
+# connection owned by a process whose name starts with sshd — checked against
+# every owner of the line, not only the first — however long it has been
+# idle. The kernel keeps such a connection, so we keep protecting it; a dead
+# session holds repair back until the kernel drops it (about two hours with
+# default kernel and sshd settings). A line that names no process at all
+# defers only while it is active: it heard from its peer within the last
+# 10 minutes, or shows no receive time (ss leaves out a zero lastrcv, which
+# reads as "just now"). Kernel mounts such as NFS name no owner and must not
+# block repair forever, so an old unowned line does not defer. An outgoing
+# ssh client does not count. Every non-empty line must have the shape real ss
+# prints here (two numbers, then the local and peer address with port). The
+# owner list is one whole field — exactly users:((...)) with nothing attached
+# to it (a process name can hold spaces, so it is parsed from the marker, not
+# by splitting the line), and any other appearance of users: is unreadable.
+# lastrcv: must also be one whole field of digits; anything else that starts
+# with lastrcv is unreadable. Anything short of that, an ss that cannot be
+# run, or a crashing parser means "do not know": defer rather than risk
+# cutting the only way in. A deferral only logs; it touches neither the
+# restart count nor the last restart time.
+ssh_in_use() {
+  ss_out=$(timeout 10 ss -HtniOp state established 2>/dev/null) ||
+    { log "deferring the NetworkManager restart: ss could not be read"; return 0; }
+  [ -n "$ss_out" ] || return 1 # no connections: nothing to protect
+  verdict=$(printf '%s\n' "$ss_out" | python3 -I -c 'import re, sys
+text = sys.stdin.buffer.read().decode("utf-8", "replace")
+for line in text.splitlines():
+    if not line.strip():
+        continue
+    f = line.split()
+    if (len(f) < 4 or not f[0].isdigit() or not f[1].isdigit()
+            or not re.search(r":[0-9]+$", f[2]) or not re.search(r":[0-9]+$", f[3])):
+        print("garbage")
+        break
+    # lastrcv must be one whole field of digits, once; anything else that
+    # starts with lastrcv makes the line unreadable. None at all reads as
+    # "just now" (ss leaves out a zero).
+    lr = [t for t in f[4:] if t.startswith("lastrcv")]
+    if len(lr) > 1 or (lr and not re.fullmatch(r"lastrcv:[0-9]+", lr[0])):
+        print("garbage")
+        break
+    i = line.find("users:")
+    if i >= 0:
+        # The owner list is one whole field, exactly users:((...)), once and
+        # with nothing attached on either side; it is parsed from the
+        # marker, not by splitting the line, because a process name can
+        # hold spaces. Any other appearance of users: is unreadable.
+        owner = r"\(\"[^\"]+\",pid=[0-9]+,fd=[0-9]+\)"
+        m = re.match(r"users:\((?:" + owner + r"(?:," + owner + r")*)\)(?=\s|$)", line[i:])
+        if m is None or not line[i - 1].isspace() or "users:" in line[i + m.end():]:
+            print("garbage")
+            break
+        owners = re.findall(r"\(\"([^\"]+)\",pid=", m.group(0))
+        if any(o.startswith("sshd") for o in owners):
+            print("inuse")
+            break
+        continue
+    if not lr or int(lr[0][8:]) < 600000:
+        print("inuse")
+        break
+else:
+    print("clear")' 2>/dev/null) || verdict=""
+  case $verdict in
+    clear) return 1 ;;
+    inuse) log "deferring the NetworkManager restart: an SSH connection to this box is in use" ;;
+    *) log "deferring the NetworkManager restart: ss output could not be read" ;;
+  esac
+  return 0
+}
+
+# At most one restart per 10 minutes and 6 per outage, reserved on disk first.
+# `systemctl restart`, not `nmcli networking off/on`: "off" is remembered across
+# reboots, so dying between the two would leave the box offline for good.
+act() { # unit
+  [ "$actions" -lt 6 ] || return 0
+  [ "$last" -eq 0 ] || [ $((now - last)) -ge 600 ] || return 0
+  actions=$((actions + 1)) last=$now
+  save || { log "cannot save state; not restarting $1"; return 0; }
+  log "restarting $1"
+  systemctl restart "$1"
+}
+
+online=0
+gw=$(ip route show default | awk '{print $3; exit}')
+if { [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; } ||
+   ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 ||
+   curl -s --max-time 8 -o /dev/null https://pkgs.tailscale.com; then
+  online=1
+  if [ "$settled" = 1 ]; then # confirmed: a new budget
+    n=0 actions=0 # the cooldown still holds
+    save || log "cannot save state"
+    exit 0
+  fi
+fi
+
+if [ "$known" = 0 ]; then
+  log "unhealthy (tailscale: $ts), earlier repairs unknown; leaving everything alone"
+  exit 0
+fi
+n=$((n + 1))
+save || { log "cannot save state; leaving everything alone"; exit 0; }
+log "unhealthy ($n), online=$online, tailscale: $ts, tailscaled: $daemon"
+# Repeat the repairs during a long outage.
+case $((n % 8)) in
+  2 | 6) if [ "$online" = 1 ]; then unit=tailscaled; else unit=NetworkManager; fi ;;
+  4) if [ "$online" = 1 ] || may_restart_ts; then unit=tailscaled; else unit=NetworkManager; fi ;;
+  *) exit 0 ;;
+esac
+case $unit in
+  tailscaled) ! may_restart_ts || act tailscaled ;;
+  NetworkManager) ! may_restart_nm || ssh_in_use || act NetworkManager ;;
+esac
+exit 0

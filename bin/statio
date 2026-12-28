@@ -1,0 +1,34 @@
+#!/bin/bash
+# Single entry point: install | uninstall | check | update | unit | status
+set -euo pipefail
+umask 022
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+BASE=$(dirname "$(dirname "$SELF")")
+# shellcheck source=/dev/null
+for f in name common check state install update unit; do source "$BASE/lib/$f.sh"; done
+
+usage() {
+  cat <<U
+usage: $NAME <command>
+  install   [--user NAME] [--root DIR] [--dry-run]
+  uninstall [--root DIR] [--dry-run]
+  check     [--json] [--root DIR]
+  update
+  unit      --user|--system NAME -- CMD...
+  status    [--resolve]
+U
+}
+
+cmd=${1:-}
+(($#)) && shift
+case $cmd in
+install) cmd_install "$@" ;;
+uninstall) cmd_uninstall "$@" ;;
+check) cmd_check "$@" ;;
+update) cmd_update "$@" ;;
+unit) cmd_unit "$@" ;;
+status) cmd_status "$@" ;;
+-h | --help | help) usage ;;
+*) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,40 @@
+#!/bin/bash
+# Run by the postboot unit after an update: check, validate, publish, clear the
+# flag. Anything but a complete result keeps the flag and records `invalid`.
+set -euo pipefail
+umask 022
+here=$(dirname "$(readlink -f "$0")")
+for f in name common check state; do source "$here/$f.sh"; done
+is_root || die "must run as root"
+state_ready
+take_lock 60
+
+status=$(run_get status)
+if [[ $status == checked ]]; then # finished before, but stopped before clearing the flag
+  publish
+  our_state "$PENDING"
+  rm -f "$PENDING"
+  exit 0
+fi
+id=$(run_get id)
+[[ $status == armed && -n $id && $(cat "$PENDING") == "$id" ]] || die "the pending flag does not match the run record"
+boot=$(boot_id) || die "cannot read the boot id"
+[[ $boot != "$(run_get armed_boot)" ]] || die "the box has not rebooted since the update"
+
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+rc=0
+STATIO_POSTBOOT=1 "$here/../bin/$NAME" check --json >"$out" || rc=$?
+case $rc:$(json_verdict "$out") in
+0:pass) verdict=passed ;;
+1:fail) verdict=failed ;;
+*) set_run boot=invalid; publish; die "the post-boot check did not complete" ;;
+esac
+result=$(python3 -I -c 'import json,sys
+d = json.load(open(sys.argv[1]))
+d["run_id"], d["boot_id"] = sys.argv[2:]
+print(json.dumps(d, indent=1))' "$out" "$id" "$boot") || die "cannot build the result"
+write_state "$RESULT" 644 "$result"
+set_run status=checked "boot=$verdict"
+publish
+rm -f "$PENDING"

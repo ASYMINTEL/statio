@@ -1,0 +1,115 @@
+#!/bin/bash
+# Exit 0 clean, 1 finding, 2 could not scan. Looks for private words, secrets and
+# non-no-reply commit emails in the working tree and all history.
+# Output never contains a whole private word: other tools' own messages are
+# dropped, because they can quote a file name.
+set -uo pipefail
+exec 3>&2 2>/dev/null # only our own messages, on fd 3; bash's can quote a path too
+say() { echo "scan: $*" >&3; }
+die() { say "$@"; exit 2; }
+# bash reads a file to its end or to an error without telling which
+readable() { cat -- "$1" >/dev/null || die "cannot read $2"; }
+top=$(git rev-parse --show-toplevel 2>/dev/null) && cd "$top" || die "not a git checkout"
+words=${STATIO_PRIVATE_WORDS:-${HOME:-}/.config/statio-private/words.txt}
+[[ -f $words && -r $words && -s $words ]] || die "private word list missing, unreadable or empty"
+
+tmp=$(mktemp -d 2>/dev/null) || die "no temp directory"
+finished=""
+cleanup() { # a crash of this script is "could not scan", never "found something"
+  local rc=$?
+  rm -rf "${tmp:?}"
+  [[ -n $finished || $rc == 2 ]] || { say "stopped before the end"; rc=2; }
+  exit "$rc"
+}
+trap cleanup EXIT
+git log --all --text -p --format='commit %H%n%an <%ae>%n%cn <%ce>%n%B' >"$tmp/history" 2>/dev/null || die "git log failed"
+git for-each-ref --format='%(refname) %(taggername) %(taggeremail) %(contents)' >>"$tmp/history" 2>/dev/null || die "git for-each-ref failed"
+git log --all --format='%ae%n%ce' >"$tmp/emails" 2>/dev/null || die "git log failed"
+sort -u "$tmp/emails" >"$tmp/emails.sorted" 2>/dev/null || die "sort failed"
+git ls-files -z -c >"$tmp/tracked" 2>/dev/null || die "git ls-files failed"
+git ls-files -z -o --exclude-standard >"$tmp/untracked" 2>/dev/null || die "git ls-files failed"
+readable "$tmp/tracked" "the file list"
+readable "$tmp/untracked" "the file list"
+mapfile -d '' -t files <"$tmp/tracked" || die "cannot read the file list"
+tracked=${#files[@]}
+mapfile -d '' -t -O "$tracked" files <"$tmp/untracked" || die "cannot read the file list"
+
+readable "$words" "the private word list"
+mapfile -t lines <"$words" || die "cannot read the private word list"
+list=()
+for w in "${lines[@]}"; do
+  w=${w%$'\r'}
+  [[ -n $w && $w != \#* ]] && list+=("$w")
+done
+((${#list[@]})) || die "private word list has no words"
+
+bad=0
+hint() { echo "${1:0:2}...(${#1} chars)"; }
+redact() { # a path, with any private word in it replaced
+  local s=$1 w
+  shopt -s nocasematch
+  for w in "${list[@]}"; do s=${s//"$w"/"$(hint "$w")"}; done
+  shopt -u nocasematch
+  echo "$s"
+}
+search() { # FILE LABEL
+  local w out rc line
+  for w in "${list[@]}"; do
+    out=$(grep -niaF -e "$w" -- "$1" 2>/dev/null)
+    rc=$?
+    ((rc < 2)) || die "cannot read $(redact "$2")"
+    ((rc == 0)) || continue
+    while IFS=: read -r line _; do
+      say "private word $(hint "$w") at $(redact "$2"):$line"
+    done <<<"$out"
+    bad=1
+  done
+}
+
+for i in "${!files[@]}"; do
+  f=${files[i]}
+  [[ $(redact "$f") == "$f" ]] || { say "private word in a file name: $(redact "$f")"; bad=1; }
+  if [[ -L $f ]]; then
+    readlink -- "$f" >"$tmp/link" 2>/dev/null || die "cannot read a link"
+    search "$tmp/link" "$f"
+  elif [[ -e $f ]]; then
+    search "$f" "$f"
+  elif ((i < tracked)); then
+    die "a tracked file is missing: $(redact "$f")"
+  fi
+done
+search "$tmp/history" "git-history"
+
+readable "$tmp/emails.sorted" "the commit emails"
+mapfile -t emails <"$tmp/emails.sorted" || die "cannot read the commit emails"
+for email in "${emails[@]}"; do
+  [[ -z $email || $email =~ @users\.noreply\.(invalid|github\.com)$ ]] ||
+    { say "a commit uses an email that is not a no-reply address"; bad=1; }
+done
+
+gl=$(command -v gitleaks || echo "$HOME/.local/bin/gitleaks")
+if [[ -x $gl ]]; then
+  leaks() {
+    "$gl" "$@" --no-banner --redact --log-level error --exit-code 1 . >/dev/null 2>&1
+    case $? in
+    0) ;;
+    1) say "gitleaks found a secret"; bad=1 ;;
+    *) die "gitleaks failed" ;;
+    esac
+  }
+  leaks dir
+  # HEAD resolves, or its branch is confirmed not to exist yet (exit 2 exactly)
+  if ! git rev-parse -q --verify HEAD >/dev/null; then
+    head=$(git symbolic-ref -q HEAD) || die "cannot read HEAD"
+    git show-ref --exists "$head"
+    (($? == 2)) || die "cannot read HEAD"
+  fi
+  commits=$(git rev-list --all --count) && [[ $commits =~ ^[0-9]+$ ]] || die "git rev-list failed"
+  ((commits == 0)) || leaks git --log-opts=--all
+else
+  say "gitleaks not found; secret scan skipped"
+fi
+
+((bad == 0)) && echo "scan: clean (${#list[@]} private words checked)"
+finished=1
+exit "$bad"

@@ -1,0 +1,158 @@
+#!/bin/bash
+# One stub for every system command. Calls are matched element by element, never
+# as joined text; anything not listed fails and is recorded. Nothing is passed
+# on to a real utility except files inside the sandbox's throwaway directories.
+cmd=$(basename "$0")
+argv=("$@")
+say() { local a; printf '%s' "$cmd"; for a in "${argv[@]}"; do printf ' %q' "$a"; done; echo; }
+unexpected() { say >>"$STATE/unexpected"; { echo -n "stub: unexpected: "; say; } >&2; exit 97; }
+is() { # the exact arguments, count included
+  local i
+  (($# == ${#argv[@]})) || return 1
+  for ((i = 0; i < $#; i++)); do [[ ${argv[i]} == "${@:i+1:1}" ]] || return 1; done
+}
+like() { # one anchored regex per argument
+  local i
+  (($# == ${#argv[@]})) || return 1
+  for ((i = 0; i < $#; i++)); do [[ ${argv[i]} =~ ^(${@:i+1:1})$ ]] || return 1; done
+}
+flag() { [[ -e $STATE/$1 ]]; }
+val() { if [[ -e $STATE/$1 ]]; then cat "$STATE/$1"; else printf '%s\n' "$2"; fi; }
+[[ $cmd == id ]] || say >>"$STUBLOG"
+
+s=/etc/systemd/system
+helper=/usr/local/lib/statio/lib/state
+run_re='[0-9]{8}T[0-9]{6}Z-[0-9]+'
+T='(sleep|suspend|hibernate|hybrid-sleep|suspend-then-hibernate)\.target'
+case $cmd in
+id)
+  if is -u; then echo "${FAKE_UID:-1000}"
+  elif is -un; then echo "${FAKE_USER:-tester}"
+  else unexpected; fi ;;
+sudo)
+  if is -v; then ! flag sudo-v-fails || ! flag updated
+  elif is "$helper" lock || is "$helper" start || is "$helper" resolve ||
+    like "$helper" finish 'failed|held' "$run_re" || like "$helper" arm "$run_re"; then
+    ! flag "helper-$2-fails" || exit 1
+    FAKE_UID=0 exec "$helper" "${@:2}"
+  elif is bootctl status || is bootctl list --json=short || is omarchy-boot-sync sync || is systemctl reboot ||
+    is snapper --csvout -c root list --columns number,description ||
+    like snapper -c root create -c number -d "statio pre-update $run_re" -p; then
+    exec "/tmp/stubs/$1" "${@:2}"
+  elif is cat /tmp/store/entries; then cat /tmp/store/entries
+  elif is test -f "${3:-}" -a -s "${3:-}" && [[ $3 =~ ^/tmp/esp/(EFI/Linux/snap[0-9]+\.efi|loader/entries/snap[0-9]+\.conf|snap[0-9]+/[A-Za-z0-9._-]+)$ ]]; then [[ -f $3 && -s $3 ]]
+  else unexpected; fi ;;
+systemctl)
+  if like is-enabled "$T"; then
+    ! flag lookup-fails || exit 1
+    if flag lookup-lies; then echo static; exit 1; fi
+    if [[ $(readlink "$s/$2") == /dev/null ]]; then echo masked; exit 1; fi
+    echo static
+  elif is is-enabled statio-net-repair.timer; then echo enabled
+  elif is is-active statio-net-repair.timer; then echo active
+  elif is show -p LoadState --value statio-net-repair.timer; then
+    ! flag loadstate-fails || exit 1; val ls-timer not-found
+  elif is show -p LoadState --value statio-net-repair.service; then
+    ! flag loadstate-fails || exit 1; val ls-service not-found
+  elif is show -p LoadState --value statio-postboot.service; then
+    ! flag loadstate-fails || exit 1; val ls-postboot not-found
+  elif is is-active tailscaled; then
+    case $(val tsd active) in
+    active) echo active ;;
+    inactive) echo inactive; exit 3 ;;
+    *) exit 1 ;; # no answer from systemd
+    esac
+  elif is show -p RuntimeWatchdogUSec --value; then val wd-run 30s
+  elif is show -p RebootWatchdogUSec --value; then val wd-reboot 2min
+  elif is restart statio-net-repair.timer || is start statio-net-repair.timer; then echo active >"$STATE/timer"
+  elif is daemon-reload || is restart NetworkManager || is restart tailscaled; then :
+  elif is reboot; then ! flag reboot-fails
+  else unexpected; fi ;;
+loginctl)
+  if is show-user tester -p Linger --value; then [[ -e /var/lib/systemd/linger/tester ]] && echo yes || echo no
+  elif is enable-linger tester; then mkdir -p /var/lib/systemd/linger && : >/var/lib/systemd/linger/tester
+  elif is disable-linger tester; then rm -f /var/lib/systemd/linger/tester
+  else unexpected; fi ;;
+sysctl)
+  if is -n kernel.panic; then val panic 0
+  elif is -q -p /etc/sysctl.d/90-statio-panic.conf; then sed -n 's/^kernel.panic=//p' "$3" >"$STATE/panic"
+  elif like -q -w 'kernel\.panic=-?[0-9]+'; then echo "${3#*=}" >"$STATE/panic"
+  else unexpected; fi ;;
+systemd-analyze)
+  if is cat-config systemd/sleep.conf || is cat-config systemd/logind.conf; then
+    for f in "/etc/$2" "/etc/$2".d/*.conf; do [[ ! -f $f ]] || { echo "# $f"; cat "$f"; echo; }; done
+    ! flag analyze-fails
+  else unexpected; fi ;;
+busctl)
+  if like call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager 'CanPowerOff|CanReboot'; then
+    val can 's "yes"'
+    ! flag bus-fails
+  else unexpected; fi ;;
+getent)
+  if is passwd root; then echo 'root:x:0:0:root:/root:/bin/bash'
+  elif is passwd tester; then echo 'tester:x:1000:1000::/home/tester:/bin/bash'
+  elif is passwd badhome; then echo 'badhome:x:1500:1500::/home/bad path:/bin/bash'
+  elif is passwd relhome; then echo 'relhome:x:1501:1501::home/relhome:/bin/bash'
+  else unexpected; fi ;;
+ip) is route show default || unexpected; echo "default via 192.0.2.1 dev eth0" ;;
+ss)
+  is -HtniOp state established || unexpected
+  ! flag ss-fails || exit 1
+  if [[ -e $STATE/ss ]]; then cat "$STATE/ss"; fi ;;
+ping) is -c1 -W3 192.0.2.1 || is -c1 -W3 1.1.1.1 || unexpected; ! flag offline ;;
+curl) is -s --max-time 8 -o /dev/null https://pkgs.tailscale.com || unexpected; ! flag offline ;;
+tailscale)
+  is status --json || unexpected
+  if flag ts-garbage; then echo '{"BackendState": "Runn'; exit 0; fi
+  echo "{\"BackendState\": \"$(val ts Running)\"}"
+  ! flag ts-fails ;; # may fail with valid-looking output
+logger) like -t statio-net-repair '.*' || unexpected ;;
+omarchy-version) is || unexpected; echo 4.6.3 ;;
+omarchy-boot-backend) is || unexpected; val backend systemd-boot; ! flag backend-fails ;;
+omarchy-boot-partitions) is || unexpected; val partitions $'disk\t/tmp/esp' ;;
+omarchy-boot-sync)
+  is sync || unexpected
+  ! flag sync-fails || exit 1
+  val entries $'snapshot-8\tsnap8.efi@1\tTitle' >/tmp/store/entries ;;
+bootctl)
+  if is status; then
+    printf 'System:\n      Firmware: x\nCurrent Boot Loader:\n       Product: %s\n\nRandom Seed:\n' "$(val product 'systemd-boot 262.2')"
+    ! flag bootctl-fails
+  elif is list --json=short; then
+    # like the real bootctl on a damaged image: noise on stderr
+    echo "bootctl: Failed to read boot entry \"snap8.efi@1\": Input/output error" >&2
+    ! flag bootctl-list-fails || exit 1
+    if [[ -e $STATE/bootctl-list.json ]]; then cat "$STATE/bootctl-list.json"; else
+      # the UKI holds two profiles; snapshot 8 is ours, plus one loader entry
+      printf '%s\n' '[' \
+        '{"type":"type2","source":"esp","id":"snap8.efi@omarchy","path":"/tmp/esp/EFI/Linux/snap8.efi","root":"/tmp/esp","options":"root=UUID=11112222 rootflags=subvol=@ rw","profile":0,"isDefault":true,"isSelected":false,"addons":null},' \
+        '{"type":"type2","source":"esp","id":"snap8.efi@1","path":"/tmp/esp/EFI/Linux/snap8.efi","root":"/tmp/esp","options":"root=UUID=11112222 rootflags=subvol=@/.snapshots/8/snapshot rw noresume","profile":1,"isDefault":false,"isSelected":false,"addons":null},' \
+        '{"type":"loader","source":"esp","id":"Omarchy.linux-omarchy","isDefault":false,"isSelected":true,"addons":null}' \
+        ']'
+    fi
+  else unexpected; fi ;;
+snapper)
+  if like -c root create -c number -d '.*' -p; then
+    ! flag create-fails || exit 1
+    printf '8,%s\n' "$(val desc "${argv[6]}")" >>"$STATE/snapshots"
+    val number 8
+  elif is --csvout -c root list --columns number,description; then
+    ! { flag list-fails || { flag list-fails-after && flag updated; }; } || exit 1
+    printf 'number,description\n0,current\n'
+    cat "$STATE/snapshots"
+    if flag rows; then cat "$STATE/rows"; fi
+  else unexpected; fi ;;
+omarchy)
+  is update -y || unexpected
+  echo "env OMARCHY_UPDATE_UNATTENDED=${OMARCHY_UPDATE_UNATTENDED-unset}" >>"$STUBLOG"
+  : >"$STATE/updated"
+  if flag hang; then echo $$ >"$STATE/updater"; while flag hang; do sleep 0.1; done; fi
+  if flag after; then source "$STATE/after"; fi
+  ! flag update-fails ;;
+tmux)
+  if is has-session -t =statio-update; then flag session
+  elif is attach -t =statio-update; then :
+  elif like new-session -d -s statio-update bash -c '"\$0" update; .*' '/usr/local/lib/statio/bin/statio'; then printf '%s\0' "${@:5}" >"$STATE/pane"
+  else unexpected; fi ;;
+*) unexpected ;;
+esac

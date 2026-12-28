@@ -1,0 +1,18 @@
+# statio
+
+> A small Bash add-on that lets an Omarchy machine run unattended and be managed over SSH: stays awake, recovers from crashes and network loss, updates with a rollback snapshot. Not an official Omarchy project. Several parts are not yet proven on real hardware.
+
+It changes system settings as root. Show the user the output of `sudo bin/statio install --user <user> --dry-run` and get their agreement before you install, uninstall or update anything.
+
+## Using it
+
+- [README](README.md): what it changes, install, uninstall, trade-offs
+- [Tested](docs/tested.md): what was seen on a real machine and what was not
+- [Limits](docs/limits.md): every known limit
+- [Check JSON](docs/check-json.md): output of `statio check --json`, check ids, exit status
+
+## Changing it
+
+- [Agent guide](AGENTS.md): code layout, tests, threat model, hard rules
+- [For the agent writing a change](COLLABORATIVE-FLUIDITY-AGENT.md)
+- [For the human reviewing it](COLLABORATIVE-FLUIDITY-HUMAN.md)

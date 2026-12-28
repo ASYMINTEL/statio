@@ -1,0 +1,22 @@
+#!/bin/bash
+# Root helper behind `update` and `status --resolve`: the only code that
+# changes the private run record. Not meant to be called by hand.
+set -euo pipefail
+umask 022
+here=$(dirname "$(readlink -f "$0")")
+for f in name common check state; do source "$here/$f.sh"; done
+is_root || die "must run as root"
+state_ready
+case ${1:-} in
+lock) # lock, refuse if unresolved, then hand the locked fd over the socket on stdin
+  take_lock
+  state_idle
+  python3 -I -c 'import socket; socket.send_fds(socket.socket(fileno=0), [b"x"], [9])' ||
+    die "cannot hand over the lock"
+  ;;
+start) state_start ;;
+finish) state_finish "${2:-}" "${3:-}" ;;
+arm) state_arm "${2:-}" ;;
+resolve) take_lock; state_resolve ;;
+*) die "unknown state command" ;;
+esac
