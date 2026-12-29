@@ -4,7 +4,11 @@ A small add-on that lets an Omarchy machine run unattended and be managed over S
 It keeps the box awake, brings it back after a crash or a lost network, and updates it
 with a rollback snapshot ready.
 
-This is not an official Omarchy project. It is early software: read
+This is not an official Omarchy project. It is early software.
+
+**Untested on a real machine:** uninstall, rolling back an update, and recovering from a
+real network drop. These three have only been run in tests with a fake root and stubbed
+system commands. Keep another way into the box, such as a screen and keyboard, and read
 [what has been tested](#what-has-been-tested) before you rely on it.
 
 ## What it changes
