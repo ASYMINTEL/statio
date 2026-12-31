@@ -164,6 +164,16 @@ start_in_tmux() {
   [[ ! -t 0 ]] || exec tmux attach -t "=$s"
 }
 
+# Installed limits apply to every tmux pane, and an updater stopped halfway for
+# want of memory can leave a broken system. So leave the pane's scope for one of
+# our own, which has no limit. Same process and terminal; only the cgroup moves.
+leave_limited_scope() {
+  local cg
+  cg=$(cat "${STATIO_PROC_CGROUP:-/proc/self/cgroup}") || die "cannot read our own cgroup; $NOT"
+  [[ ${cg##*/} == tmux-spawn-*.scope || ${cg##*/} == t3code-*.scope ]] || return 0
+  exec systemd-run --user --scope --quiet --unit="$NAME-update-$$" "$SELF" update
+}
+
 # The lock file is root's. A root helper opens and locks it and passes the open
 # file back over a socket; we restart with it as fd 9. Every child inherits it,
 # so the lock lasts until this program and the updater are both gone.
@@ -192,6 +202,7 @@ cmd_update() {
     start_in_tmux
     return 0
   fi
+  leave_limited_scope
   [[ $(readlink "/proc/$$/fd/9" 2>/dev/null) == "$LOCK" ]] || restart_with_lock
 
   local version run_id desc help entry rc=0

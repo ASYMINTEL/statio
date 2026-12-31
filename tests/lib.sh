@@ -8,7 +8,7 @@ mkdir -p /tmp/stubs "$STATE"
 
 cp "$REPO/tests/stub" /tmp/stubs/.stub
 for c in systemctl loginctl sysctl nmcli omarchy omarchy-version omarchy-boot-backend omarchy-boot-partitions omarchy-boot-sync \
-  bootctl snapper sudo reboot poweroff shutdown halt ping curl ip ss tailscale logger tmux systemd-analyze busctl id getent; do
+  bootctl snapper sudo reboot poweroff shutdown halt ping curl ip ss tailscale logger tmux systemd-analyze systemd-run findmnt busctl id getent; do
   ln -s .stub "/tmp/stubs/$c"
 done
 export PATH=/tmp/stubs:/usr/bin:/bin

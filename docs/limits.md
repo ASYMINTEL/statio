@@ -62,6 +62,53 @@ The short list is in the [README](../README.md#know-before-you-install).
   first good check, or on a reboot.
 - It restarts services. It cannot fix a router, a cable or a wrong Wi-Fi password.
 
+## Agent memory
+
+- The limit is set per scope, by name: `t3code-*.scope` (T3 Code gives each agent one;
+  seen with 0.1.18) and `tmux-spawn-*.scope` (tmux gives each pane one). It holds for
+  every user on the box. If T3 Code or tmux change these names, or run without systemd,
+  there is no limit, and `statio check` cannot see that either.
+- No limit from statio: programs started straight from an SSH shell or a desktop
+  terminal, containers, and services you wrote yourself. `statio unit` prints the same
+  limit into the service it writes.
+- At the limit the kernel stops one process in that scope, usually the largest. That can
+  be the agent itself or the build it started. The rest of the scope keeps running.
+- The limit is for each agent. Several large agents together can still fill the RAM; then
+  systemd-oomd, or the kernel, has to step in.
+- It stops accidents, not attacks: a program running as you can lift its own limit.
+- Files in `/tmp` count toward the agent that wrote them while `/tmp` is in RAM.
+- Agents already running at install keep running without a limit until the reboot, and
+  `agent-memory` fails until then.
+- To change the limit, add a file that sorts after statio's, for example
+  `/etc/systemd/user/tmux-spawn-.scope.d/95-mine.conf` with `[Scope]` and
+  `MemoryMax=60%`, then reboot. The check accepts any limit below 100%. Do not edit
+  statio's own file: uninstall would keep it and report a CONFLICT.
+- `statio update` moves out of the pane's scope before it does anything, so the updater
+  has no limit. If it cannot move, it stops and nothing is updated.
+
+## Temp files
+
+- `/tmp` moves at the next reboot. What is in it at that moment is lost, as at any reboot
+  before. `/var/tmp` is not touched.
+- At every boot `/tmp` is emptied, and the system still removes files older than 10 days
+  once a day. Anything stored on the disk under `/tmp` before the move goes too.
+- A program can now fill the disk through `/tmp`; in RAM it stopped at half the RAM.
+  Install refuses with less than 5 GiB free on `/`; after that only `statio check` warns.
+- With `/tmp` on the root filesystem, a snapshot also holds what was in `/tmp` when it was
+  made, and keeps that disk space until the snapshot is deleted.
+- Left alone, and never emptied by statio: a `/tmp` line in `/etc/fstab`, a `tmp.mount` of
+  your own, or one that is already masked. If yours keeps `/tmp` in RAM, `temp-on-disk`
+  keeps failing.
+- After uninstall and a reboot `/tmp` is in RAM again. Files left on the disk are then
+  hidden under it and still take space. To see them:
+  `sudo mount --bind / /mnt && ls -A /mnt/tmp`, then `sudo umount /mnt`.
+
+## CPU speed
+
+- The check reads the governor, the energy preference, the speed limit and the turbo
+  switch. It does not measure speed and does not see heat or power limits in the firmware.
+- A power-saving profile on a laptop running from its battery fails the check too.
+
 ## Install and uninstall
 
 - `--root DIR` runs `install`, `check` or `uninstall` against another tree

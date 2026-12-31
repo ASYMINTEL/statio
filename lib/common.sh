@@ -25,20 +25,30 @@ F_POWER=/etc/systemd/logind.conf.d/91-$NAME-power.conf
 F_POLKIT=/etc/polkit-1/rules.d/50-$NAME-power.rules
 F_WATCHDOG=/etc/systemd/system.conf.d/90-$NAME-watchdog.conf
 F_PANIC=/etc/sysctl.d/90-$NAME-panic.conf
+F_MEM_T3=/etc/systemd/user/t3code-.scope.d/90-$NAME-memory.conf
+F_MEM_TMUX=/etc/systemd/user/tmux-spawn-.scope.d/90-$NAME-memory.conf
+F_TMP=/etc/tmpfiles.d/90-$NAME-tmp.conf # sorts before the system's tmp.conf, so its /tmp line wins
 F_NET=$U/$NAME-net-repair.service
 F_TIMER=$U/$NAME-net-repair.timer
 F_POSTBOOT=$U/$NAME-postboot.service
 L_BIN=/usr/local/bin/$NAME
 L_TIMER=$U/timers.target.wants/$NAME-net-repair.timer
 L_POSTBOOT=$U/multi-user.target.wants/$NAME-postboot.service
+L_TMP=$U/tmp.mount
 STATE_FILES="$SUMMARY $RESULT $RUN $PENDING"
+
+# Limits for one agent. Both are shares of the RAM: systemd 261 takes the swap
+# percentage from the RAM too, whatever its manual says.
+AGENT_MEMORY=40%
+AGENT_SWAP=20%
+TMP_MIN_GIB=5 # free space wanted on the disk that holds /tmp
 
 managed_files() {
   local f
   echo "$LIBDIR/bin/$NAME"
   for f in $PROGRAM; do echo "$LIBDIR/$f"; done
   printf '%s\n' "$F_SLEEP" "$F_AWAKE" "$F_POWER" "$F_POLKIT" "$F_WATCHDOG" "$F_PANIC" \
-    "$F_NET" "$F_TIMER" "$F_POSTBOOT"
+    "$F_MEM_T3" "$F_MEM_TMUX" "$F_TMP" "$F_NET" "$F_TIMER" "$F_POSTBOOT"
 }
 
 link_target() { # managed link path -> the only target it may have
@@ -47,6 +57,7 @@ link_target() { # managed link path -> the only target it may have
   "$L_BIN") echo "$LIBDIR/bin/$NAME" ;;
   "$L_TIMER") echo "$F_TIMER" ;;
   "$L_POSTBOOT") echo "$F_POSTBOOT" ;;
+  "$L_TMP") echo /dev/null ;;
   *)
     for t in $TARGETS; do
       [[ $1 != "$U/$t.target" ]] || { echo /dev/null; return 0; }
@@ -58,7 +69,7 @@ link_target() { # managed link path -> the only target it may have
 
 managed_links() {
   local t
-  printf '%s\n' "$L_BIN" "$L_TIMER" "$L_POSTBOOT"
+  printf '%s\n' "$L_BIN" "$L_TIMER" "$L_POSTBOOT" "$L_TMP"
   for t in $TARGETS; do echo "$U/$t.target"; done
 }
 
@@ -153,6 +164,14 @@ polkit.addRule(function(action, subject) {
 });
 R
 }
+
+# Two lines for a unit: the most RAM and swap it may use.
+memory_limits() { printf 'MemoryMax=%s\nMemorySwapMax=%s\n' "$AGENT_MEMORY" "$AGENT_SWAP"; }
+
+mount_info() { # PATH -> filesystem type and free bytes of the mount that holds it
+  findmnt -bnro FSTYPE,AVAIL -T "$1" 2>/dev/null
+}
+is_bytes() { [[ $1 =~ ^[0-9]{1,18}$ ]]; }
 
 take_lock() { # [SECONDS]: held on fd 9 until every process that inherited it is gone
   safe_path "$LOCK"

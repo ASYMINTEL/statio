@@ -29,6 +29,9 @@ boot it ran on). It counts only if both fit the last update.
 | `panic` | `kernel.panic` is 10 |
 | `net-repair-timer` | the network repair timer is enabled (live: and active) |
 | `tailscale-running` | Tailscale's BackendState is `Running`, or Tailscale is not installed; not checked under `--root` |
+| `agent-memory` | T3 Code agents and tmux panes get a memory limit, and (live) every one running now has it |
+| `temp-on-disk` | `/tmp` is not in RAM and its disk has at least 5 GiB free; under `--root`: `tmp.mount` is masked |
+| `cpu-speed` | no setting holds the CPU below its full speed, or the system does not control CPU speed; not checked under `--root` |
 | `last-update-boot` | no update is on record, or the last one passed its post-boot check on a later boot |
 
 ## Exit status
@@ -39,4 +42,5 @@ command was given bad arguments (no JSON).
 ## Changes
 
 Removing or renaming a field or id, or changing what one means, is a breaking
-change and bumps `schema_version`.
+change and bumps `schema_version`. Adding an id is not. `agent-memory`, `temp-on-disk` and
+`cpu-speed` were added in this way, so do not count on a fixed number of checks.

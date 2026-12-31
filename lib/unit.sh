@@ -56,6 +56,8 @@ cmd_unit() {
   echo "ExecStart=$line"
   echo "Restart=on-failure"
   echo "RestartSec=10"
+  memory_limits
+  echo "OOMPolicy=continue"
   echo
   echo "[Install]"
   [[ $scope == --user ]] && echo "WantedBy=default.target" || echo "WantedBy=multi-user.target"

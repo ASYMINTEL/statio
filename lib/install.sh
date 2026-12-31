@@ -124,6 +124,20 @@ target_state() {
 # Only a permanent mask counts: a masked-runtime one is gone after a reboot.
 masked() { [[ $(target_state "$1" || true) == masked ]]; }
 
+# Who decides where /tmp lives. Only systemd's own default is ever changed.
+#   stock   systemd's tmp.mount, which keeps /tmp in RAM
+#   masked  already switched off, so /tmp is a plain directory
+#   own     set in /etc/fstab or by another unit
+tmp_setup() {
+  local state
+  state=$(target_state tmp.mount) || return 1
+  if [[ $state == masked ]]; then echo masked
+  elif [[ $state != static ]] || present "$L_TMP"; then echo own
+  elif present /etc/fstab; then
+    safe /etc/fstab && awk '$1 !~ /^#/ && $2 ~ /^\/tmp\/*$/ { own = 1 } END { print (own ? "own" : "stock") }' "$ROOT/etc/fstab"
+  else echo stock; fi
+}
+
 # Shape only, so nothing outside the root is ever followed: the managed files,
 # our private files and the linger marker must be real files or absent; managed
 # links and state files are only ever renamed, removed or replaced.
@@ -196,7 +210,7 @@ program_dirs_safe() {
 }
 
 cmd_install() {
-  local user=${SUDO_USER:-} t f linger panic=none state head
+  local user=${SUDO_USER:-} t f linger panic=none state head tmp type free
   declare -A prior
   while (($#)); do
     case $1 in
@@ -242,6 +256,13 @@ cmd_install() {
   for t in $TARGETS; do
     prior[$t]=$(target_state "$t.target") || die "cannot read the state of $t.target; nothing was changed"
   done
+  tmp=$(tmp_setup) || die "cannot read how /tmp is set up; nothing was changed"
+  if live && [[ $tmp == stock ]]; then
+    read -r type free < <(mount_info /) && is_bytes "$free" ||
+      die "cannot read the free space on /; nothing was changed"
+    ((free >= TMP_MIN_GIB << 30)) ||
+      die "less than $TMP_MIN_GIB GiB free on /, where /tmp would move; nothing was changed"
+  fi
   if present "$LINGER/$user"; then linger=yes; else linger=no; fi
   if live; then
     panic=$(sysctl -n kernel.panic) || die "cannot read kernel.panic; nothing was changed"
@@ -291,6 +312,29 @@ C
 HandlePowerKey=poweroff
 C
   put "$F_POLKIT" 644 <<<"$(polkit_rule "$user")" # not a pipe: put must run in this shell
+
+  # agents: a limit for each one. T3 Code and tmux start every agent or pane in
+  # a scope of its own, and a drop-in for the name prefix reaches each of them.
+  # continue: the kernel stops one process, systemd leaves the rest running.
+  for f in "$F_MEM_T3" "$F_MEM_TMUX"; do
+    put "$f" 644 <<C
+[Scope]
+$(memory_limits)
+OOMPolicy=continue
+C
+  done
+
+  # temp: a plain directory on disk instead of RAM. The disk keeps files over a
+  # reboot and RAM does not, so D! empties it at boot; the system's own rule
+  # still removes files older than 10 days.
+  case $tmp in
+  stock)
+    link "$L_TMP"
+    put "$F_TMP" 644 <<<"D! /tmp 1777 root root 10d"
+    ;;
+  masked) echo "  /tmp is already kept out of RAM; left as it is" ;;
+  own) echo "  /tmp is set up in /etc/fstab or by another unit; left as it is" ;;
+  esac
 
   # recovery
   if has_watchdog; then
@@ -377,7 +421,7 @@ C
   if ((DRY)); then
     echo "dry run: nothing was written"
   else
-    echo "installed. Reboot for the power button and watchdog settings to take effect."
+    echo "installed. Reboot for the power button, watchdog, agent memory and /tmp settings to take effect."
   fi
 }
 
@@ -569,7 +613,7 @@ cmd_uninstall() {
     echo "uninstall is incomplete: resolve the CONFLICT lines, then run uninstall again (from the source checkout if the command is gone)."
     return 1
   else
-    echo "uninstalled. Reboot to drop the power button and watchdog settings."
+    echo "uninstalled. Reboot to drop the power button, watchdog, agent memory and /tmp settings."
     echo "$ROOT$LOCK stays, so that two runs can never lock different files."
     [[ $(ls -A "$ROOT$VAR") == lock ]] ||
       echo "Its directory also holds files $NAME did not create. Look before removing it."

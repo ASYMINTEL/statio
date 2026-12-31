@@ -1,8 +1,8 @@
 # statio
 
 A small add-on that lets an Omarchy machine run unattended and be managed over SSH.
-It keeps the box awake, brings it back after a crash or a lost network, and updates it
-with a rollback snapshot ready.
+It keeps the box awake, brings it back after a crash or a lost network, stops one runaway
+agent from using up its memory, and updates it with a rollback snapshot ready.
 
 This is not an official Omarchy project. It is early software.
 
@@ -22,6 +22,14 @@ system commands. Keep another way into the box, such as a screen and keyboard, a
   timer that restarts NetworkManager or Tailscale when the network is lost.
   NetworkManager is not restarted while the system lists an established OpenSSH
   connection to the box, or when that list cannot be read (docs/limits.md).
+- **Agent memory:** each agent that T3 Code starts, and each tmux pane, may use at most
+  40% of the RAM, plus swap worth another 20% of the RAM. One that wants more has a process stopped; the
+  other agents, SSH and Tailscale are outside that limit. An agent started straight
+  from an SSH shell has no limit: start it in tmux.
+- **Temp files:** `/tmp` moves from RAM to the disk (after a reboot) and is emptied at
+  every boot. If you set up `/tmp` yourself, it is left alone.
+- **CPU:** changes nothing. `statio check` says when a setting holds the CPU below its
+  full speed.
 - **Update:** makes its own snapshot and checks it in the boot loader's own
   listing: one entry that points at the snapshot's subvolume, with the entry file
   and any separate kernel and initrd files present. The listing shows that the
@@ -40,7 +48,7 @@ Written for Omarchy 4.6.3. From a checkout of this repository:
 ```bash
 sudo bin/statio install --user <user> --dry-run   # lists every step, writes nothing
 sudo bin/statio install --user <user>
-sudo reboot                                       # power button and watchdog need it
+sudo reboot                                       # several settings need it
 statio check
 ```
 
@@ -50,7 +58,7 @@ the way are saved and put back on uninstall.
 ## Use
 
 ```bash
-statio check            # 11 checks; --json for programs, see docs/check-json.md
+statio check            # 14 checks; --json for programs, see docs/check-json.md
 statio update           # as your user; over SSH: ssh -t <user>@example-box statio update
 statio status           # the last update; --resolve after an interrupted one
 statio unit --user my-agent -- my-agent serve
@@ -79,6 +87,10 @@ version, uninstall, reboot, then install from the new checkout.
 - **There is no automatic rollback.** You get the snapshot number and the commands.
 - **With the Limine loader, `update` never reboots by itself** and a successful update
   always ends as `held`.
+- **The memory limit covers everything in a tmux pane**, a large build of your own
+  included. [How to change it](docs/limits.md#agent-memory).
+- **`/tmp` on disk has no size limit of its own.** Install needs 5 GiB free on `/`, and
+  `statio check` fails when less is left.
 - **Network checks:** every 2 minutes it pings your gateway. Only if that fails does it
   try `1.1.1.1`, then `pkgs.tailscale.com`. `statio` sends nothing else.
 
@@ -89,7 +101,8 @@ The full list is in [docs/limits.md](docs/limits.md).
 On one real mini PC (Omarchy, systemd-boot, December 2026): the dry run, the install, a
 reboot without a password, and all 11 checks before and after that reboot.
 That build predates this repository, and `bin/` and `lib/` have changed since,
-so those results are for the older version.
+so those results are for the older version. The memory limits, `/tmp` on disk and the CPU
+check are newer than that and have not been installed on a real machine.
 
 **Not yet proven on a real machine:** recovery from a freeze or kernel panic, repair of a
 lost network, `statio update` and its rollback, uninstall, Limine, and any other hardware.

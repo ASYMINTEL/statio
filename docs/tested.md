@@ -16,6 +16,13 @@ have changed since (reviewed fixes), so those results are for the older version,
 for the code in this tree. The private-data scan, the test runner
 and the documents changed too.
 
+The memory limits, `/tmp` on disk and the CPU check came later and have not been installed
+on a real machine. On a development machine a real systemd 261 loaded the limit files:
+both scope names got the limit, a neighbouring scope did not, and the updater's own scope
+had none. With a small test limit, a process that went over it was stopped while the shell
+that started it went on. `systemd-tmpfiles` emptied a throwaway `/tmp` with `--boot` and
+left it alone without.
+
 Reported by the owner of that machine, not a recorded test: the power button powers it
 off. It also starts by itself when power returns; that is a firmware setting, not something
 `statio` does.

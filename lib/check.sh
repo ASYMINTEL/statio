@@ -1,6 +1,6 @@
 # check / status. JSON shape: docs/check-json.md
 SCHEMA_VERSION=1
-CHECK_IDS="sleep-targets-masked sleep-config logind-awake power-key polkit-rule linger watchdog panic net-repair-timer tailscale-running last-update-boot"
+CHECK_IDS="sleep-targets-masked sleep-config logind-awake power-key polkit-rule linger watchdog panic net-repair-timer tailscale-running agent-memory temp-on-disk cpu-speed last-update-boot"
 IDS=() OKS=() DETAILS=()
 
 result() { # ID 0|nonzero DETAIL
@@ -18,13 +18,17 @@ probe() {
 # Last value of KEY in the file's own section, across a config and its drop-ins.
 # sysctl files have no sections: a [Section] line there is junk, not a scope.
 # ponytail: root mode reads only $ROOT/etc, not vendor drop-ins in /usr/lib.
-conf_text() { # sleep|logind|system|sysctl
+conf_text() { # sleep|logind|system|sysctl|PREFIX.scope
   local f files
-  if live && [[ $1 != sysctl ]]; then
+  if live && [[ $1 != sysctl && $1 != *.scope ]]; then
     systemd-analyze cat-config "systemd/$1.conf" 2>/dev/null
     return
   fi
-  if [[ $1 == sysctl ]]; then files=(/etc/sysctl.d/); else files=("/etc/systemd/$1.conf" "/etc/systemd/$1.conf.d/"); fi
+  case $1 in
+  sysctl) files=(/etc/sysctl.d/) ;;
+  *.scope) files=("/etc/systemd/user/$1.d/") ;;
+  *) files=("/etc/systemd/$1.conf" "/etc/systemd/$1.conf.d/") ;;
+  esac
   for f in "${files[@]}"; do
     if [[ $f != */ ]]; then
       set -- "$ROOT$f"
@@ -43,9 +47,9 @@ conf_text() { # sleep|logind|system|sysctl
     done
   done
 }
-conf_get() { # sleep|logind|system|sysctl KEY
+conf_get() { # sleep|logind|system|sysctl|PREFIX.scope KEY
   local text section=""
-  case $1 in sleep) section=Sleep ;; logind) section=Login ;; system) section=Manager ;; esac
+  case $1 in sleep) section=Sleep ;; logind) section=Login ;; system) section=Manager ;; *.scope) section=Scope ;; esac
   text=$(conf_text "$1") || { echo unreadable; return 0; }
   awk -v k="$2" -v want="$section" '
     function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
@@ -144,6 +148,89 @@ check_tailscale() {
   fi
   [[ $s == Running ]] && result tailscale-running 0 Running ||
     result tailscale-running 1 "BackendState is ${s:-unreadable}"
+}
+
+is_limit() { # a MemoryMax= value that limits anything
+  local n
+  [[ $1 =~ ^([0-9]{1,15})(\.[0-9]+)?([KMGT%]?)$ ]] || return 1
+  n=$((10#${BASH_REMATCH[1]}))
+  ((n > 0)) && { [[ ${BASH_REMATCH[3]} != % ]] || ((n < 100)); }
+}
+
+# The settings first, then what the kernel enforces on every agent running now.
+check_agent_memory() {
+  local kind got max ram dirs d bad="" loose=0 cg=${STATIO_CGROUP_DIR:-/sys/fs/cgroup}/user.slice
+  for kind in t3code tmux-spawn; do
+    got=$(conf_get "$kind-.scope" MemoryMax)
+    is_limit "$got" || bad+="$kind: MemoryMax=${got:-unset} "
+  done
+  if live && [[ -z $bad ]]; then
+    ram=$(awk '$1 == "MemTotal:" { print $2 * 1024 }' /proc/meminfo)
+    dirs=$(find "$cg" -type d \( -name 't3code-*.scope' -o -name 'tmux-spawn-*.scope' \) 2>/dev/null) || true
+    while IFS= read -r d; do
+      [[ -n $d ]] || continue
+      max=$(cat "$d/memory.max" 2>/dev/null) || max=""
+      [[ -d $d ]] || continue # it ended while we looked
+      is_bytes "$max" && ((max < ram)) || loose=$((loose + 1))
+    done <<<"$dirs"
+    ((loose == 0)) || bad="$loose running without a limit; agents started before the install get one after a reboot"
+  fi
+  result agent-memory ${#bad} "${bad:-every T3 Code agent and tmux pane has a limit}"
+}
+
+check_temp() {
+  local type="" free=""
+  if ! live; then
+    [[ $(tmp_setup || true) == masked ]] && result temp-on-disk 0 "tmp.mount is masked" ||
+      result temp-on-disk 1 "tmp.mount is not masked"
+    return
+  fi
+  read -r type free < <(mount_info /tmp) || true
+  if [[ $type == tmpfs || $type == ramfs ]]; then
+    result temp-on-disk 1 "/tmp is in RAM (reboot after install; a /tmp line in /etc/fstab is left alone)"
+  elif ! is_bytes "$free"; then
+    result temp-on-disk 1 "cannot read where /tmp is"
+  elif ((free < TMP_MIN_GIB << 30)); then
+    result temp-on-disk 1 "less than $TMP_MIN_GIB GiB free on the disk that holds /tmp"
+  else
+    result temp-on-disk 0 "on disk ($type), $((free >> 30)) GiB free"
+  fi
+}
+
+# Is a setting holding the CPU below its full speed? Reads what the kernel uses,
+# not the name of a power profile: with some drivers a profile changes nothing.
+# Changes nothing itself.
+check_cpu() {
+  local d=${STATIO_CPU_DIR:-/sys/devices/system/cpu} c driver governor epp max top n=0 bad=""
+  live || { result cpu-speed 0 "not checked under --root"; return; }
+  add() { [[ "; $bad" == *"; $1; "* ]] || bad+="$1; "; }
+  first() { local w=""; read -r w _ 2>/dev/null <"$1" || true; echo "$w"; } # first word, or nothing
+  for c in "$d"/cpu[0-9]*/cpufreq; do
+    [[ -r $c/scaling_governor ]] || continue
+    n=$((n + 1))
+    driver=$(first "$c/scaling_driver") governor=$(first "$c/scaling_governor")
+    epp=$(first "$c/energy_performance_preference")
+    # These two drivers scale by themselves under "powersave"; elsewhere it
+    # pins the lowest speed.
+    [[ $governor != powersave || $driver == intel_pstate || $driver == amd-pstate-epp ]] ||
+      add "governor is powersave"
+    [[ $epp != power ]] || add "energy preference is power"
+    # acpi-cpufreq lists its steps, and its top step sits below the turbo speed
+    # in cpuinfo_max_freq although the CPU does reach turbo.
+    max=$(first "$c/scaling_max_freq")
+    top=$(tr -s ' ' '\n' 2>/dev/null <"$c/scaling_available_frequencies" | sort -n | tail -1) || true
+    [[ -n $top ]] || top=$(first "$c/cpuinfo_max_freq")
+    if ! is_bytes "$max" || ! is_bytes "$top"; then add "speed limit cannot be read"
+    elif ((max < top)); then add "speed is limited to $((max / 1000)) of $((top / 1000)) MHz"
+    fi
+  done
+  [[ $(first "$d/cpufreq/boost") != 0 && $(first "$d/intel_pstate/no_turbo") != 1 ]] || add "turbo is off"
+  max=$(first "$d/intel_pstate/max_perf_pct")
+  [[ -z $max || $max == 100 ]] || add "intel_pstate is limited to $max%"
+  if [[ -n $bad ]]; then result cpu-speed 1 "${bad%; }"
+  elif ((n == 0)); then result cpu-speed 0 "the system does not control CPU speed here; skipped"
+  else result cpu-speed 0 "not held back ($driver, $governor)"
+  fi
 }
 
 # One field of the public summary: `user`, or a field of the last run (empty if
@@ -281,6 +368,9 @@ run_checks() {
   fi && result net-repair-timer 0 "enabled" || result net-repair-timer 1 "timer not enabled and active"
 
   check_tailscale
+  check_agent_memory
+  check_temp
+  check_cpu
   check_last_update
 }
 

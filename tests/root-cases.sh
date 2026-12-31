@@ -436,7 +436,7 @@ PY
       # stopped inside a write, a hidden temp file may stay, and so its directory
       find "$r" -name '.statio.*' -delete
       find "$r/var/lib/statio-status" "$r/usr/local/lib" "$r"/etc/systemd/{sleep,system}.conf.d \
-        "$r"/etc/systemd/system/*.wants "$r/var/lib/statio/backup" -type d -empty -delete 2>/dev/null
+        "$r"/etc/systemd/{user,system/*.wants} "$r/etc/tmpfiles.d" "$r/var/lib/statio/backup" -type d -empty -delete 2>/dev/null
       if [[ -e $r/var/lib/statio/lock ]]; then
         [[ $(tree_kept_lock "$r" fresh) == "$before" ]]
       else
@@ -621,6 +621,65 @@ c_check_fails_named() {
   has "$out" "ok    linger"
 }
 
+c_agent_memory() {
+  local r out d f v
+  r=$(mkroot fresh)
+  "$S" install --user $U --root "$r" >/dev/null || return 1
+  for d in t3code tmux-spawn; do
+    f=$r/etc/systemd/user/$d-.scope.d/90-statio-memory.conf
+    [[ $(cat "$f") == $'[Scope]\nMemoryMax=40%\nMemorySwapMax=20%\nOOMPolicy=continue' ]] || { cat "$f"; return 1; }
+    for v in infinity 0 0% 100% 400% -1 lots ''; do # a later file that lifts the limit
+      printf '[Scope]\nMemoryMax=%s\n' "$v" >"${f%/*}/95-mine.conf"
+      out=$("$S" check --json --root "$r") && { echo "passed: $v"; return 1; }
+      fails_only "$out" agent-memory && has "$out" "$d: MemoryMax=${v:-unset}" || return 1
+    done
+    for v in 60% 2.5G 3221225472 08G; do # another limit is fine
+      printf '[Scope]\nMemoryMax=%s\n' "$v" >"${f%/*}/95-mine.conf"
+      "$S" check --root "$r" >/dev/null || { echo "refused: $v"; return 1; }
+    done
+    rm "${f%/*}/95-mine.conf"
+    mv "$f" "$r/saved"
+    out=$("$S" check --json --root "$r") && return 1
+    fails_only "$out" agent-memory || return 1
+    mv "$r/saved" "$f"
+  done
+  # a limit for the user's own tmux panes stays after uninstall
+  printf '[Scope]\nMemoryMax=60%%\n' >"$r/etc/systemd/user/tmux-spawn-.scope.d/95-mine.conf"
+  "$S" uninstall --root "$r" >/dev/null || return 1
+  [[ $(ls "$r/etc/systemd/user/tmux-spawn-.scope.d") == 95-mine.conf && ! -e $r/etc/systemd/user/t3code-.scope.d ]]
+}
+
+c_temp() {
+  local r out before k
+  r=$(mkroot fresh)
+  "$S" install --user $U --root "$r" >/dev/null || return 1
+  [[ $(readlink "$r/etc/systemd/system/tmp.mount") == /dev/null ]] || return 1
+  [[ $(cat "$r/etc/tmpfiles.d/90-statio-tmp.conf") == "D! /tmp 1777 root root 10d" ]] || return 1
+  rm "$r/etc/systemd/system/tmp.mount"
+  out=$("$S" check --json --root "$r") && return 1
+  fails_only "$out" temp-on-disk || return 1
+  # a setup that is not systemd's default is never touched, and never emptied at boot
+  for k in fstab fstab-slash unit masked; do
+    r=$(mkroot fresh)
+    case $k in
+    fstab) printf '# /tmp x\nUUID=1 / btrfs rw 0 0\nUUID=2\t/tmp\text4 rw 0 0\n' >"$r/etc/fstab" ;;
+    fstab-slash) echo 'tmpfs /tmp/ tmpfs size=1G 0 0' >"$r/etc/fstab" ;;
+    unit) echo '[Mount]' >"$r/etc/systemd/system/tmp.mount" ;;
+    masked) ln -s /dev/null "$r/etc/systemd/system/tmp.mount" ;;
+    esac
+    before=$(tree "$r")
+    out=$("$S" install --user $U --root "$r") || return 1
+    has "$out" "left as it is" && [[ ! -e $r/etc/tmpfiles.d ]] || { echo "$k: touched"; return 1; }
+    "$S" uninstall --root "$r" >/dev/null || return 1
+    [[ $(tree_kept_lock "$r" fresh) == "$before" ]] || { echo "$k: tree differs"; return 1; }
+  done
+  # a comment or another mount point is not a /tmp line
+  r=$(mkroot fresh)
+  printf '#tmpfs /tmp tmpfs rw 0 0\n # tmpfs /tmp tmpfs\nUUID=1 /tmp2 ext4 rw 0 0\n' >"$r/etc/fstab"
+  "$S" install --user $U --root "$r" >/dev/null || return 1
+  [[ -L $r/etc/systemd/system/tmp.mount ]]
+}
+
 c_no_watchdog() {
   local r
   r=$(mkroot fresh)
@@ -656,6 +715,7 @@ c_unit() {
   has "$u" 'ExecStart=/usr/bin/env "my-agent" "--msg" "a \"b\" 50%% $$x"' || return 1
   has "$u" Restart=on-failure || return 1
   has "$u" StartLimitBurst= || return 1
+  has "$u" MemoryMax=40% && has "$u" MemorySwapMax=20% && has "$u" OOMPolicy=continue || return 1
   has "$u" WantedBy=default.target || return 1
   s=$(SUDO_USER=root "$S" unit --system agent -- /usr/bin/true) || return 1
   has "$s" User=root || return 1
@@ -1289,6 +1349,8 @@ t "polkit rule: one user, four actions, no locality condition" c_polkit
 t "polkit check passes only against the exact rule" c_polkit_exact
 t "polkit check compares bytes, not text" c_polkit_bytes
 t "check names each failure" c_check_fails_named
+t "agent memory: limits per scope, a lifted one fails, the user's own stays" c_agent_memory
+t "temp: moved only from systemd's default; other setups left alone" c_temp
 t "no hardware watchdog: skipped" c_no_watchdog
 t "check --json: schema_version 1, ids match the doc" c_json
 t "status on a box without it" c_status

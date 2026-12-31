@@ -23,7 +23,7 @@ val() { if [[ -e $STATE/$1 ]]; then cat "$STATE/$1"; else printf '%s\n' "$2"; fi
 s=/etc/systemd/system
 helper=/usr/local/lib/statio/lib/state
 run_re='[0-9]{8}T[0-9]{6}Z-[0-9]+'
-T='(sleep|suspend|hibernate|hybrid-sleep|suspend-then-hibernate)\.target'
+T='(sleep|suspend|hibernate|hybrid-sleep|suspend-then-hibernate)\.target|tmp\.mount'
 case $cmd in
 id)
   if is -u; then echo "${FAKE_UID:-1000}"
@@ -47,6 +47,7 @@ systemctl)
     ! flag lookup-fails || exit 1
     if flag lookup-lies; then echo static; exit 1; fi
     if [[ $(readlink "$s/$2") == /dev/null ]]; then echo masked; exit 1; fi
+    if [[ $2 == tmp.mount ]] && flag tmp-generated; then echo generated; exit 0; fi
     echo static
   elif is is-enabled statio-net-repair.timer; then echo enabled
   elif is is-active statio-net-repair.timer; then echo active
@@ -94,6 +95,16 @@ getent)
   elif is passwd badhome; then echo 'badhome:x:1500:1500::/home/bad path:/bin/bash'
   elif is passwd relhome; then echo 'relhome:x:1501:1501::home/relhome:/bin/bash'
   else unexpected; fi ;;
+findmnt)
+  if is -bnro FSTYPE,AVAIL -T /; then val mnt-root 'btrfs 107374182400'
+  elif is -bnro FSTYPE,AVAIL -T /tmp; then val mnt-tmp 'btrfs 107374182400'
+  else unexpected; fi
+  ! flag findmnt-fails ;;
+systemd-run)
+  like --user --scope --quiet '--unit=statio-update-[0-9]+' /usr/local/lib/statio/bin/statio update || unexpected
+  ! flag scope-fails || exit 1
+  echo "0::/user.slice/x/app.slice/${4#--unit=}.scope" >"$STATIO_PROC_CGROUP"
+  exec "${@:5}" ;;
 ip) is route show default || unexpected; echo "default via 192.0.2.1 dev eth0" ;;
 ss)
   is -HtniOp state established || unexpected

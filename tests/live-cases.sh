@@ -6,7 +6,10 @@ printf 'root:x:0:0::/root:/bin/sh\ntester:x:1000:1000::/home/tester:/bin/sh\n' >
 mkdir -p /etc/systemd/system /etc/polkit-1/rules.d /etc/sysctl.d
 export STATIO_WATCHDOG_DEV=/tmp/watchdog0 STATIO_WAIT=0 OMARCHY_BOOT_STORE=/tmp/store
 export OMARCHY_BOOT_SYSTEMD_MARKER=/tmp/marker STATIO_BOOT_ID_FILE=/tmp/boot_id
-export STATIO_PROC_CMDLINE=/tmp/cmdline
+export STATIO_PROC_CMDLINE=/tmp/cmdline STATIO_PROC_CGROUP=/tmp/cgroup
+export STATIO_CGROUP_DIR=/tmp/cg STATIO_CPU_DIR=/tmp/cpu
+echo '0::/user.slice/user-1000.slice/session-3.scope' >$STATIO_PROC_CGROUP
+mkdir -p $STATIO_CGROUP_DIR/user.slice $STATIO_CPU_DIR
 : >$STATIO_WATCHDOG_DEV
 : >$OMARCHY_BOOT_SYSTEMD_MARKER
 mkdir -p /tmp/store /tmp/esp/EFI/Linux /tmp/esp/loader/entries
@@ -31,6 +34,19 @@ c_lookup_error() {
     # only the lock and its directory
     [[ $(find /var/lib/* /usr/local -type f) == $VAR/lock && -z $(find /etc -newer $VAR/lock -type f) ]] || return 1
   done
+}
+
+c_temp_preflight() { # /tmp may only move to a disk with room, and only from systemd's default
+  local v out
+  for v in 'btrfs 5368709119' 'btrfs' 'btrfs lots' ''; do
+    echo "$v" >"$STATE/mnt-root"
+    ! as_root "$S" install --user tester || { echo "accepted: $v"; return 1; }
+    [[ $(find /var/lib/* /usr/local -type f) == $VAR/lock ]] || return 1
+  done
+  : >"$STATE/tmp-generated" # an fstab line: no move, so the room does not matter
+  out=$(as_root "$S" install --user tester --dry-run) || return 1
+  rm "${STATE:?}/mnt-root" "$STATE/tmp-generated"
+  has "$out" "left as it is" && hasnot "$out" "tmp.mount" && hasnot "$out" "tmpfiles.d"
 }
 
 c_live_dry() {
@@ -96,6 +112,75 @@ c_polkit_unprivileged() {
   fails_only "$out" polkit-rule && fails_only "$out2" polkit-rule
 }
 
+c_agent_memory_live() { # what the kernel enforces on running agents
+  local out u=$STATIO_CGROUP_DIR/user.slice/user-1000.slice/user@1000.service/app.slice a b
+  a=$u/app-t3code.slice/t3code-codex-0a1b.scope b=$u/tmux-spawn-0a-1b.scope
+  mkdir -p "$a" "$b" "$u/other.scope"
+  echo 1000000000 >"$a/memory.max"; echo 1000000000 >"$b/memory.max"; echo max >"$u/other.scope/memory.max"
+  "$I" check >/dev/null || return 1
+  for v in max 99999999999999999 "" junk; do
+    echo "$v" >"$b/memory.max"
+    out=$("$I" check --json) && { echo "passed: $v"; return 1; }
+    fails_only "$out" agent-memory && has "$out" "1 running without a limit" || return 1
+  done
+  rm "$b/memory.max" # no memory controller
+  out=$("$I" check --json) && return 1
+  fails_only "$out" agent-memory || return 1
+  rm -r "${STATIO_CGROUP_DIR:?}/user.slice"
+  "$I" check >/dev/null # nobody logged in: only the settings count
+  out=$?
+  mkdir -p $STATIO_CGROUP_DIR/user.slice
+  return $out
+}
+
+c_temp_live() {
+  local out v
+  for v in 'tmpfs 107374182400' 'ramfs 0' 'btrfs 5368709119' 'btrfs' 'btrfs lots' ''; do
+    echo "$v" >"$STATE/mnt-tmp"
+    out=$("$I" check --json) && { echo "passed: $v"; return 1; }
+    fails_only "$out" temp-on-disk || return 1
+  done
+  echo 'btrfs 5368709120' >"$STATE/mnt-tmp"
+  "$I" check >/dev/null || return 1
+  rm "${STATE:?}/mnt-tmp"
+}
+
+cpu() { # DRIVER GOVERNOR MAX HWMAX [STEPS [EPP]]: two CPUs
+  local c
+  rm -rf "${STATIO_CPU_DIR:?}"
+  for c in 0 1; do
+    c=$STATIO_CPU_DIR/cpu$c/cpufreq
+    mkdir -p "$c"
+    echo "$1" >"$c/scaling_driver"; echo "$2" >"$c/scaling_governor"
+    echo "$3" >"$c/scaling_max_freq"; echo "$4" >"$c/cpuinfo_max_freq"
+    [[ -z ${5:-} ]] || echo "$5 " >"$c/scaling_available_frequencies"
+    [[ -z ${6:-} ]] || echo "$6" >"$c/energy_performance_preference"
+  done
+}
+c_cpu_live() {
+  local out
+  good() { "$I" check >/dev/null || { echo "refused: $1"; "$I" check; return 1; }; }
+  held() { out=$("$I" check --json) && { echo "passed: $1"; return 1; }; fails_only "$out" cpu-speed && has "$out" "$1"; }
+  # acpi-cpufreq with turbo on: the limit reads 2.1 GHz, the CPU reaches 3.7
+  cpu acpi-cpufreq schedutil 2100000 3700000 '2100000 1700000 1400000'
+  mkdir $STATIO_CPU_DIR/cpufreq; echo 1 >$STATIO_CPU_DIR/cpufreq/boost
+  good "turbo above the listed steps" || return 1
+  echo 0 >$STATIO_CPU_DIR/cpufreq/boost; held "turbo is off" || return 1
+  cpu acpi-cpufreq powersave 2100000 3700000 '2100000 1400000'; held "governor is powersave" || return 1
+  cpu acpi-cpufreq schedutil 1400000 3700000 '1400000 2100000'; held "limited to 1400 of 2100 MHz" || return 1
+  cpu intel_pstate powersave 4500000 4500000 '' balance_performance; good "intel_pstate powersave" || return 1
+  mkdir $STATIO_CPU_DIR/intel_pstate
+  echo 1 >$STATIO_CPU_DIR/intel_pstate/no_turbo; held "turbo is off" || return 1
+  echo 0 >$STATIO_CPU_DIR/intel_pstate/no_turbo
+  echo 50 >$STATIO_CPU_DIR/intel_pstate/max_perf_pct; held "limited to 50%" || return 1
+  cpu amd-pstate-epp powersave 4500000 4500000 '' power; held "energy preference is power" || return 1
+  cpu amd-pstate-epp powersave junk 4500000; held "cannot be read" || return 1
+  cpu amd-pstate-epp powersave 4500000 4500000
+  echo 2250000 >$STATIO_CPU_DIR/cpu1/cpufreq/scaling_max_freq; held "limited to 2250 of 4500 MHz" || return 1 # one core
+  rm -rf "${STATIO_CPU_DIR:?}"; good "no speed control, as in a VM" || return 1
+  mkdir $STATIO_CPU_DIR
+}
+
 c_update_root() {
   local out
   out=$(FAKE_UID=0 TMUX=x "$I" update 2>&1) && return 1
@@ -117,6 +202,7 @@ scenario() {
   rm -f /tmp/esp/EFI/Linux/* /tmp/esp/loader/entries/*
   echo image >/tmp/esp/EFI/Linux/snap8.efi
   echo $BOOT1 >$STATIO_BOOT_ID_FILE
+  echo '0::/user.slice/user-1000.slice/session-3.scope' >$STATIO_PROC_CGROUP
   : >"$STUBLOG"
 }
 run() { out=$(TMUX=x "$I" update 2>&1) && rc=0 || rc=$?; }
@@ -523,6 +609,25 @@ c_orphan_updater() { # kill the wrapper: the updater still holds the lock
   printf '7,4.6.2\n' >"$STATE/snapshots"
   run
   [[ $rc == 0 ]]
+}
+
+c_update_leaves_limit() { # the updater must not run under an agent's limit
+  local s
+  for s in tmux-spawn-0a-1b t3code-codex-0a1b; do
+    scenario
+    echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/$s.scope" >$STATIO_PROC_CGROUP
+    : >"$STATE/scope-fails"
+    ! TMUX=x "$I" update || return 1
+    hasnot "$(cat "$STUBLOG")" "snapper" || return 1
+    rm "${STATE:?}/scope-fails"
+    : >"$STUBLOG"
+    TMUX=x "$I" update || return 1
+    [[ $(line "systemd-run --user --scope") -lt $(line "sudo -v") && $(line "sudo -v") -lt $(line "omarchy update -y") ]] || return 1
+    [[ $(grep -c '^systemd-run' "$STUBLOG") == 1 ]] || return 1
+  done
+  scenario # outside such a scope nothing moves
+  TMUX=x "$I" update || return 1
+  hasnot "$(cat "$STUBLOG")" "systemd-run"
 }
 
 c_pane() { # run the command the tmux session would get
@@ -982,10 +1087,14 @@ c_two_installs() { # at once: exactly one wins
 }
 
 t "live: unreadable or contradictory prior state aborts before any change" c_lookup_error
+t "live: no room on disk for /tmp aborts before any change; fstab is left alone" c_temp_preflight
 t "live --dry-run writes nothing, needs root, calls nothing that changes" c_live_dry
 t "live install matches its dry run; private and public modes" c_install
 t "live status and check" c_status
 t "check: failed commands with good-looking output do not pass" c_live_reads
+t "check: a running agent without a limit fails" c_agent_memory_live
+t "check: /tmp in RAM, a full disk or no answer fails" c_temp_live
+t "check: each way to hold the CPU back is named; turbo is not mistaken for one" c_cpu_live
 t "unprivileged polkit check asks logind" c_polkit_unprivileged
 t "update refuses root" c_update_root
 t "clean update: snapshot, record, update, sudo -v, arm, reboot, in that order" c_update_clean
@@ -1022,6 +1131,7 @@ t "a held lock refuses update" c_update_locked
 t "a lock on any public file blocks nothing" c_public_flock
 t "wrapper killed: updater keeps the lock, then interrupted until resolved" c_orphan_updater
 t "tmux pane command runs the update" c_pane
+t "update leaves the agent limit before it starts, or stops" c_update_leaves_limit
 t "attach path, new and existing session" c_attach
 t "post-boot pass publishes and clears the flag" c_postboot_ok
 t "post-boot negative result is recorded and shows the saved rollback" c_postboot_fail
