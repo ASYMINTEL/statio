@@ -1126,6 +1126,33 @@ c_memory_linked_dropin() {
   ((rc == 0)) && fails_only "$out" agent-memory
 }
 
+c_memory_helper_dies() {
+  local out rc=0 d=/tmp/dying
+  mkdir "$d"
+  # A limit check killed without a word must not pass.
+  printf '#!/bin/sh\nkill -9 $PPID\n' >"$d/busctl"
+  chmod +x "$d/busctl"
+  out=$(PATH=$d:$PATH "$I" check --json 2>/dev/null) && rc=1
+  fails_only "$out" agent-memory || rc=1
+  rm "$d/busctl"
+  # Neither must a cgroup search that keeps failing; one failure is retried.
+  cat >"$d/find" <<'STUB'
+#!/bin/sh
+case "$*" in *tmux-spawn-*) [ -e /tmp/dying/retry ] || exit 1
+  [ -e /tmp/dying/failed ] || { : >/tmp/dying/failed; exit 1; } ;;
+esac
+exec /usr/bin/find "$@"
+STUB
+  chmod +x "$d/find"
+  out=$(PATH=$d:$PATH "$I" check --json) && rc=1
+  fails_only "$out" agent-memory || rc=1
+  : >"$d/retry"
+  PATH=$d:$PATH "$I" check >/dev/null || rc=1
+  [[ -e $d/failed ]] || rc=1
+  rm -r "$d"
+  return $rc
+}
+
 c_acp_coverage() {
   local out d=$STATIO_CGROUP_DIR/user.slice/x/app.slice/t3code.service
   mkdir -p "$d"/{t3-acp-one,t3-acp-two}
@@ -1296,6 +1323,7 @@ t "a state file that appears after install is kept" c_late_state_file
 t "someone else's file at a recorded state path is kept, by update and uninstall" c_state_occupant
 t "advisory failures do not fail the update" c_postboot_advisory
 t "a linked drop-in is followed on the live system" c_memory_linked_dropin
+t "a limit check or cgroup search that dies does not pass" c_memory_helper_dies
 t "ACP cgroups are counted without failing" c_acp_coverage
 t "updater leaves a scope from a descendant cgroup" c_nested_agent_scope
 t "userspace set speed and CPU without turbo" c_cpu_userspace

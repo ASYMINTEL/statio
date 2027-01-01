@@ -89,7 +89,8 @@ The short list is in the [README](../README.md#know-before-you-install).
   user's manager search path and verifies both caps against MemTotal. Under
   `--root` it uses systemd's default search paths with the target user's home and
   runtime UID from the target passwd file when available. The check fails if it
-  cannot read the effective drop-ins or the live caps. Edits to Statio's own file
+  cannot read the effective drop-ins or the live caps. It follows a drop-in that is
+  a link, except under `--root`, where it fails. Edits to Statio's own file
   produce a CONFLICT on uninstall.
 - `statio update` moves out of the pane's scope before it does anything, so the updater
   has no limit. If it cannot move, it stops and nothing is updated.

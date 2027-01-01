@@ -323,10 +323,12 @@ check_agent_memory() {
     result agent-memory 1 "cannot read MemTotal"
     return
   fi
-  detail=$(agent_settings "$user" "$ram" 2>&1) || bad=$detail
+  detail=$(agent_settings "$user" "$ram" 2>&1) || bad=${detail:-the limit check did not finish}
   if live && [[ -d $cg ]]; then
-    dirs=$(find "$cg" -type d \( -name 't3code-*.scope' -o -name 'tmux-spawn-*.scope' \
-      -o -path '*/t3code.service/t3-acp-*' -name 't3-acp-*' \) 2>/dev/null) || true # one may end while we look
+    for _ in 1 2 3; do # find fails when a scope ends while it looks
+      dirs=$(find "$cg" -type d \( -name 't3code-*.scope' -o -name 'tmux-spawn-*.scope' \
+        -o -path '*/t3code.service/t3-acp-*' -name 't3-acp-*' \) 2>/dev/null) && break
+    done || bad+="; cannot read all running cgroups"
     while IFS= read -r d; do
       [[ -n $d ]] || continue
       if [[ ${d##*/} == t3-acp-* ]]; then
