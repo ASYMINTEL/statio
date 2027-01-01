@@ -64,25 +64,33 @@ The short list is in the [README](../README.md#know-before-you-install).
 
 ## Agent memory
 
-- The limit is set per scope, by name: `t3code-*.scope` (T3 Code gives each agent one;
-  seen with 0.1.18) and `tmux-spawn-*.scope` (tmux gives each pane one). It holds for
-  every user on the box. If T3 Code or tmux change these names, or run without systemd,
-  there is no limit, and `statio check` cannot see that either.
-- No limit from statio: programs started straight from an SSH shell or a desktop
-  terminal, containers, and services you wrote yourself. `statio unit` prints the same
-  limit into the service it writes.
-- At the limit the kernel stops one process in that scope, usually the largest. That can
-  be the agent itself or the build it started. The rest of the scope keeps running.
+- The limit applies to `t3code-*.scope` and `tmux-spawn-*.scope` for every user.
+  It covers T3 Code agents launched in their own matching scope and tmux panes
+  launched in a matching scope by a server that can reach the user manager.
+  ACP agents inside `t3code.service` are outside Statio's limits. The check counts
+  their `t3-acp-*` cgroups. tmux jobs from `run-shell`, `pipe-pane` and `if-shell`
+  run outside the pane scopes.
+- Programs started straight from SSH or a desktop terminal, containers, and services
+  of your own are outside these scope limits. `statio unit` can print a limited service.
+- At the cap the kernel can stop a process in the scope, including the agent or a
+  build it started. Statio sets `OOMPolicy=continue`, which overrides T3 Code's
+  `OOMPolicy=stop` and leaves the rest of the scope running.
 - The limit is for each agent. Several large agents together can still fill the RAM; then
   systemd-oomd, or the kernel, has to step in.
 - It stops accidents, not attacks: a program running as you can lift its own limit.
 - Files in `/tmp` count toward the agent that wrote them while `/tmp` is in RAM.
-- Agents already running at install keep running without a limit until the reboot, and
-  `agent-memory` fails until then.
-- To change the limit, add a file that sorts after statio's, for example
+- A user manager reload can apply a limit to already running scopes. On Arch, a
+  package update that ships user units can trigger that reload during the update.
+  Over-limit scopes can lose a process at that point. Before a reload, a new scope
+  may get the limit, depending on which unit files the manager has loaded.
+- To change the limit, add a later drop-in such as
   `/etc/systemd/user/tmux-spawn-.scope.d/95-mine.conf` with `[Scope]` and
-  `MemoryMax=60%`, then reboot. The check accepts any limit below 100%. Do not edit
-  statio's own file: uninstall would keep it and report a CONFLICT.
+  `MemoryMax=60%`. Reload the user manager or reboot. The check reads the installed
+  user's manager search path and verifies both caps against MemTotal. Under
+  `--root` it uses systemd's default search paths with the target user's home and
+  runtime UID from the target passwd file when available. The check fails if it
+  cannot read the effective drop-ins or the live caps. Edits to Statio's own file
+  produce a CONFLICT on uninstall.
 - `statio update` moves out of the pane's scope before it does anything, so the updater
   has no limit. If it cannot move, it stops and nothing is updated.
 
@@ -96,17 +104,23 @@ The short list is in the [README](../README.md#know-before-you-install).
   Install refuses with less than 5 GiB free on `/`; after that only `statio check` warns.
 - With `/tmp` on the root filesystem, a snapshot also holds what was in `/tmp` when it was
   made, and keeps that disk space until the snapshot is deleted.
-- Left alone, and never emptied by statio: a `/tmp` line in `/etc/fstab`, a `tmp.mount` of
-  your own, or one that is already masked. If yours keeps `/tmp` in RAM, `temp-on-disk`
-  keeps failing.
-- After uninstall and a reboot `/tmp` is in RAM again. Files left on the disk are then
-  hidden under it and still take space. To see them:
+- Install decides whether to manage `/tmp` once. It leaves a pre-existing `/tmp`
+  fstab entry, owner unit or `tmp.mount.d` drop-in alone. It also leaves an existing
+  permanent mask alone. A recorded owner setup passes `temp-on-disk`. A setup
+  added after Statio began managing `/tmp` does not remove Statio's boot cleanup.
+- Live uninstall keeps a managed on-disk `/tmp` visible until the reboot using a
+  runtime mask. Install refuses while `tmp.mount` is masked at runtime. After
+  reboot, systemd can mount its RAM `/tmp` again. Files on the disk are then hidden
+  and still take space. To see them, run
   `sudo mount --bind / /mnt && ls -A /mnt/tmp`, then `sudo umount /mnt`.
 
 ## CPU speed
 
 - The check reads the governor, the energy preference, the speed limit and the turbo
-  switch. It does not measure speed and does not see heat or power limits in the firmware.
+  switch, including the requested speed for the userspace governor. It measures
+  settings exposed by the kernel. On drivers that cannot distinguish a disabled
+  turbo switch from missing hardware support, a CPU without turbo can still be
+  reported as having turbo off.
 - A power-saving profile on a laptop running from its battery fails the check too.
 
 ## Install and uninstall
@@ -149,9 +163,11 @@ The short list is in the [README](../README.md#know-before-you-install).
   readable, the check asks logind what the installed user may do instead.
 - If linger was off before install, uninstall turns it off, also when you have come to
   want it since then. Turn it on again with `loginctl enable-linger <user>`.
-- Uninstall puts everything back except `/run/statio` (until the next boot) and one empty
-  root-owned file and its directory, `/var/lib/statio/lock`, so that two runs can never
-  lock different files. To remove the lock by hand:
+- A killed install can leave temporary files such as `.statio.XXXXXX` alongside
+  managed paths. Uninstall leaves these files and their nonempty directories in place.
+  The runtime tmp.mount mask and `/run/statio` last until reboot. The empty lock
+  file and its directory stay so that two runs cannot lock different files.
+  To remove the lock by hand:
   `sudo rm /var/lib/statio/lock && sudo rmdir /var/lib/statio`.
 - There is no in-place upgrade: uninstall, reboot, then install the new version.
 

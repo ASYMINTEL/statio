@@ -28,10 +28,10 @@ set_run() { # KEY=VALUE...
   write_state "$RUN" 600 "$content"
 }
 
-summary_json() { # USER [RECORD]: the record defaults to the one in $RUN
-  local k sep='{' record=${2:-}
-  if (($# < 2)) && [[ -z $ROOT && -f $RUN ]]; then record=$(cat "$RUN") || return 1; fi
-  printf '{"schema_version": 1, "user": %s, "run": ' "$(json_str "$1")"
+summary_json() { # USER TMP-SETUP [RECORD]: the record defaults to the one in $RUN
+  local k sep='{' record=${3:-}
+  if (($# < 3)) && [[ -z $ROOT && -f $RUN ]]; then record=$(cat "$RUN") || return 1; fi
+  printf '{"schema_version": 1, "user": %s, "tmp_setup": %s, "run": ' "$(json_str "$1")" "$(json_str "$2")"
   if [[ -n $record ]]; then
     for k in id version loader snapshot status armed_boot boot rollback; do
       printf '%s"%s": %s' "$sep" "$k" "$(json_str "$(sed -n "s/^$k=//p" <<<"$record")")"
@@ -44,10 +44,11 @@ summary_json() { # USER [RECORD]: the record defaults to the one in $RUN
 }
 
 publish() { # [RECORD]
-  local user json
+  local user tmp json
   user=$(awk -F'\t' '$1 == "linger" { print $2 }' "$MANIFEST")
   valid_user "$user" || die "cannot read the installed user from $MANIFEST"
-  json=$(summary_json "$user" "$@") || die "cannot read $RUN"
+  tmp=$(awk -F'\t' '$1 == "tmp" { print $2 }' "$MANIFEST")
+  json=$(summary_json "$user" "$tmp" "$@") || die "cannot read $RUN"
   write_state "$SUMMARY" 644 "$json"
 }
 

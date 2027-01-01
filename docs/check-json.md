@@ -3,7 +3,13 @@
 `statio check --json` prints this object. `last-boot-check.json`,
 written under `/var/lib/statio-status/` by the post-boot unit, has the same shape and
 version, plus `run_id` (string, the update it belongs to) and `boot_id` (string, the
-boot it ran on). It counts only if both fit the last update.
+boot it ran on). Both must fit the last update. Saved results may contain a nonempty subset of
+known check IDs. Duplicate and unknown IDs are rejected.
+
+`agent-memory`, `temp-on-disk` and `cpu-speed` still affect the JSON `ok` field and
+the exit status of `statio check`. The post-boot unit saves the full result, then
+decides the update verdict using the other checks. A saved result can have
+`"ok": false` even when the update passed its post-boot check.
 
 | field | type | meaning |
 |---|---|---|
@@ -29,8 +35,8 @@ boot it ran on). It counts only if both fit the last update.
 | `panic` | `kernel.panic` is 10 |
 | `net-repair-timer` | the network repair timer is enabled (live: and active) |
 | `tailscale-running` | Tailscale's BackendState is `Running`, or Tailscale is not installed; not checked under `--root` |
-| `agent-memory` | T3 Code agents and tmux panes get a memory limit, and (live) every one running now has it |
-| `temp-on-disk` | `/tmp` is not in RAM and its disk has at least 5 GiB free; under `--root`: `tmp.mount` is masked |
+| `agent-memory` | the installed user’s matching scope drop-ins set memory and swap caps below RAM, and any matching scopes inspected live have both caps; ACP cgroups inside `t3code.service` are counted in the detail |
+| `temp-on-disk` | `/tmp` is not in RAM and its disk has at least 5 GiB free; under `--root`, `tmp.mount` is masked; an owner setup recorded at install passes in both modes |
 | `cpu-speed` | no setting holds the CPU below its full speed, or the system does not control CPU speed; not checked under `--root` |
 | `last-update-boot` | no update is on record, or the last one passed its post-boot check on a later boot |
 

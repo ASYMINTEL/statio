@@ -47,6 +47,7 @@ systemctl)
     ! flag lookup-fails || exit 1
     if flag lookup-lies; then echo static; exit 1; fi
     if [[ $(readlink "$s/$2") == /dev/null ]]; then echo masked; exit 1; fi
+    if [[ $2 == tmp.mount && -L /run/systemd/system/tmp.mount ]]; then echo masked-runtime; exit 1; fi
     if [[ $2 == tmp.mount ]] && flag tmp-generated; then echo generated; exit 0; fi
     echo static
   elif is is-enabled statio-net-repair.timer; then echo enabled
@@ -66,6 +67,11 @@ systemctl)
   elif is show -p RuntimeWatchdogUSec --value; then val wd-run 30s
   elif is show -p RebootWatchdogUSec --value; then val wd-reboot 2min
   elif is restart statio-net-repair.timer || is start statio-net-repair.timer; then echo active >"$STATE/timer"
+  elif is --no-reload mask --runtime tmp.mount; then
+    ! flag tmp-mask-fails || exit 1
+    mkdir -p /run/systemd/system && ln -s /dev/null /run/systemd/system/tmp.mount || exit 1
+    if flag tmp-mask-kill; then kill -KILL "$PPID"; fi
+  elif is daemon-reload && flag tmp-reload-kill; then kill -KILL "$PPID"
   elif is daemon-reload || is restart NetworkManager || is restart tailscaled; then :
   elif is reboot; then ! flag reboot-fails
   else unexpected; fi ;;
@@ -80,12 +86,17 @@ sysctl)
   elif like -q -w 'kernel\.panic=-?[0-9]+'; then echo "${3#*=}" >"$STATE/panic"
   else unexpected; fi ;;
 systemd-analyze)
-  if is cat-config systemd/sleep.conf || is cat-config systemd/logind.conf; then
+  if is --user unit-paths; then
+    exec /usr/bin/systemd-analyze --user unit-paths
+  elif is cat-config systemd/sleep.conf || is cat-config systemd/logind.conf; then
     for f in "/etc/$2" "/etc/$2".d/*.conf; do [[ ! -f $f ]] || { echo "# $f"; cat "$f"; echo; }; done
     ! flag analyze-fails
   else unexpected; fi ;;
 busctl)
-  if like call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager 'CanPowerOff|CanReboot'; then
+  if like --user --json=short '--machine=tester@\.host' get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager UnitPath ||
+    is --user --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager UnitPath; then
+    val unit-paths '{"type":"as","data":["/tmp/tester-config/systemd/user","/etc/systemd/user","/run/systemd/user","/usr/lib/systemd/user"]}'
+  elif like call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager 'CanPowerOff|CanReboot'; then
     val can 's "yes"'
     ! flag bus-fails
   else unexpected; fi ;;

@@ -22,12 +22,12 @@ system commands. Keep another way into the box, such as a screen and keyboard, a
   timer that restarts NetworkManager or Tailscale when the network is lost.
   NetworkManager is not restarted while the system lists an established OpenSSH
   connection to the box, or when that list cannot be read (docs/limits.md).
-- **Agent memory:** each agent that T3 Code starts, and each tmux pane, may use at most
-  40% of the RAM, plus swap worth another 20% of the RAM. One that wants more has a process stopped; the
-  other agents, SSH and Tailscale are outside that limit. An agent started straight
-  from an SSH shell has no limit: start it in tmux.
-- **Temp files:** `/tmp` moves from RAM to the disk (after a reboot) and is emptied at
-  every boot. If you set up `/tmp` yourself, it is left alone.
+- **Agent memory:** Statio caps T3 Code agents and tmux panes that run in their own
+  `t3code-*.scope` or `tmux-spawn-*.scope` at 40% of RAM plus swap worth 20% of RAM.
+  ACP agents inside `t3code.service` and agents started straight from SSH are outside
+  these limits. The kernel can stop a process that exceeds its scope's cap.
+- **Temp files:** On a stock setup, `/tmp` moves from RAM to disk after reboot and is
+  emptied at each boot. Install detects an owner-configured `/tmp` and leaves it alone.
 - **CPU:** changes nothing. `statio check` says when a setting holds the CPU below its
   full speed.
 - **Update:** makes its own snapshot and checks it in the boot loader's own
@@ -87,7 +87,7 @@ version, uninstall, reboot, then install from the new checkout.
 - **There is no automatic rollback.** You get the snapshot number and the commands.
 - **With the Limine loader, `update` never reboots by itself** and a successful update
   always ends as `held`.
-- **The memory limit covers everything in a tmux pane**, a large build of your own
+- **The memory limit covers everything in a matching tmux pane scope**, a large build of your own
   included. [How to change it](docs/limits.md#agent-memory).
 - **`/tmp` on disk has no size limit of its own.** Install needs 5 GiB free on `/`, and
   `statio check` fails when less is left.

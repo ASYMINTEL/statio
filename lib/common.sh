@@ -120,7 +120,7 @@ state_format() { # PATH
   local re text id='[0-9]{8}T[0-9]{6}Z-[0-9]+' f=$ROOT$1
   [[ ! -L $f && -f $f ]] || return 1
   case $1 in
-  "$SUMMARY") re='^\{"schema_version": [0-9]+, "user": "[a-z_][a-z0-9_-]*", "run": (null\}|\{)' ;;
+  "$SUMMARY") re='^\{"schema_version": [0-9]+, "user": "[a-z_][a-z0-9_-]*", ("tmp_setup": "(stock|masked|own|)", )?"run": (null\}|\{)' ;;
   "$RESULT") re=$'^\\{\n "schema_version": [0-9]+,\n "' ;;
   "$RUN") re="^id=$id"$'(\n|$)' ;;
   "$PENDING") re="^$id\$" ;;

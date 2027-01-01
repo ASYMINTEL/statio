@@ -14,7 +14,8 @@ done
 export PATH=/tmp/stubs:/usr/bin:/bin
 
 # A case fails on the first `|| return 1`, or on any command a stub did not expect.
-t() { # NAME FUNCTION
+t() { test_case "$@"; }
+test_case() { # NAME FUNCTION
   rm -f "${STATE:?}/unexpected"
   count=$((count + 1))
   if ("$2") >/tmp/case.log 2>&1 && [[ ! -e $STATE/unexpected ]]; then

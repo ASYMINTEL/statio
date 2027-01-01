@@ -164,13 +164,13 @@ start_in_tmux() {
   [[ ! -t 0 ]] || exec tmux attach -t "=$s"
 }
 
-# Installed limits apply to every tmux pane, and an updater stopped halfway for
+# Installed limits apply to matching agent and pane scopes, and an updater stopped halfway for
 # want of memory can leave a broken system. So leave the pane's scope for one of
 # our own, which has no limit. Same process and terminal; only the cgroup moves.
 leave_limited_scope() {
   local cg
   cg=$(cat "${STATIO_PROC_CGROUP:-/proc/self/cgroup}") || die "cannot read our own cgroup; $NOT"
-  [[ ${cg##*/} == tmux-spawn-*.scope || ${cg##*/} == t3code-*.scope ]] || return 0
+  [[ $cg/ =~ /(tmux-spawn|t3code)-[^/]*\.scope/ ]] || return 0
   exec systemd-run --user --scope --quiet --unit="$NAME-update-$$" "$SELF" update
 }
 

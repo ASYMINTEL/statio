@@ -6,7 +6,7 @@
 # line whose change never happened; uninstall treats that as already undone.
 #
 #   linger USER yes|no   prior state   mask TARGET STATE   prior state
-#   panic N|none         prior value
+#   panic N|none         prior value   tmp stock|masked|own   install-time setup
 #   dir/state PATH       we created it
 #   file SHA PATH, link TARGET PATH    we created it, with this content
 #   backup IDENT PATH    the original from PATH is in $BACKUP
@@ -131,8 +131,13 @@ masked() { [[ $(target_state "$1" || true) == masked ]]; }
 tmp_setup() {
   local state
   state=$(target_state tmp.mount) || return 1
-  if [[ $state == masked ]]; then echo masked
-  elif [[ $state != static ]] || present "$L_TMP"; then echo own
+  if [[ $state == masked-runtime ]]; then echo masked-runtime
+  elif [[ $state == masked ]]; then echo masked
+  elif ! live && present /run/systemd/system/tmp.mount; then
+    safe /run/systemd/system/tmp.mount link || return 1
+    if [[ $(readlink "$ROOT/run/systemd/system/tmp.mount") == /dev/null ]]; then echo masked-runtime
+    else echo own; fi
+  elif [[ $state != static ]] || present "$L_TMP" || present "$L_TMP.d"; then echo own
   elif present /etc/fstab; then
     safe /etc/fstab && awk '$1 !~ /^#/ && $2 ~ /^\/tmp\/*$/ { own = 1 } END { print (own ? "own" : "stock") }' "$ROOT/etc/fstab"
   else echo stock; fi
@@ -172,16 +177,17 @@ first_manifest() { MAN=("$@") && save_manifest; }
 # name before anything would be saved. Device numbers are compared, which also
 # refuses a bind mount of another filesystem and a different Btrfs subvolume;
 # the kernel renames across neither.
-save_targets_same_fs() {
+save_targets_same_fs() { # initial /tmp setup, if known
   local p dev fdev base
   base=$VAR
   while [[ ! -d $ROOT$base ]]; do base=$(dirname "$base"); done
   dev=$(stat -c %d "$ROOT$base") ||
     die "cannot read the filesystem of $base; nothing was changed"
   for p in $STATE_FILES $(managed_files) $(managed_links); do
-    # a unit file that is present is refused as a taken name, never saved
+    # Taken unit names are refused, and an existing tmp.mount is left alone.
     case $p in
-    "$F_NET" | "$F_TIMER" | "$F_POSTBOOT") continue ;;
+    "$F_NET" | "$F_TIMER" | "$F_POSTBOOT" | "$L_TMP") continue ;;
+    "$F_TMP") [[ $1 == own || $1 == masked ]] && continue ;;
     esac
     present "$p" || continue
     fdev=$(stat -c %d "$ROOT$p" 2>/dev/null) ||
@@ -226,10 +232,13 @@ cmd_install() {
     getent passwd "$user" >/dev/null || die "no such user: $user"
   fi
 
+  tmp=$(tmp_setup || true)
+  [[ $tmp != masked-runtime ]] || die "tmp.mount is masked at runtime; reboot first"
+
   # Preflight: read everything before changing anything. Only the lock file and
   # its directory may be made on the way; a refusal can leave them.
   check_paths "$user" file
-  save_targets_same_fs
+  save_targets_same_fs "$tmp"
   if live; then
     program_dirs_safe
   fi
@@ -256,7 +265,9 @@ cmd_install() {
   for t in $TARGETS; do
     prior[$t]=$(target_state "$t.target") || die "cannot read the state of $t.target; nothing was changed"
   done
+  # Recheck under the lock in case an uninstall finished while we waited.
   tmp=$(tmp_setup) || die "cannot read how /tmp is set up; nothing was changed"
+  [[ $tmp != masked-runtime ]] || die "tmp.mount is masked at runtime; reboot first"
   if live && [[ $tmp == stock ]]; then
     read -r type free < <(mount_info /) && is_bytes "$free" ||
       die "cannot read the free space on /; nothing was changed"
@@ -269,7 +280,7 @@ cmd_install() {
     [[ $panic =~ ^-?[0-9]+$ ]] || die "unexpected kernel.panic value; nothing was changed"
   fi
 
-  head=("linger"$'\t'"$user"$'\t'"$linger" "panic"$'\t'"$panic")
+  head=("linger"$'\t'"$user"$'\t'"$linger" "panic"$'\t'"$panic" "tmp"$'\t'"$tmp")
   for t in $TARGETS; do head+=("mask"$'\t'"$t.target"$'\t'"${prior[$t]}"); done
   act "create $MANIFEST" first_manifest "${head[@]}"
   printf '  prior state: %s\n' "${head[@]//$'\t'/ }"
@@ -278,7 +289,7 @@ cmd_install() {
   need_dirs "$PUB" 755
   for f in $STATE_FILES; do backup "$f"; done
   act "own state file $SUMMARY" record state "$SUMMARY"
-  act "write $SUMMARY" atomic_write "$SUMMARY" 644 "$(summary_json "$user")"
+  act "write $SUMMARY" atomic_write "$SUMMARY" 644 "$(summary_json "$user" "$tmp")"
 
   # program: a fixed file list
   put "$LIBDIR/bin/$NAME" 755 <"$SELF"
@@ -313,8 +324,7 @@ HandlePowerKey=poweroff
 C
   put "$F_POLKIT" 644 <<<"$(polkit_rule "$user")" # not a pipe: put must run in this shell
 
-  # agents: a limit for each one. T3 Code and tmux start every agent or pane in
-  # a scope of its own, and a drop-in for the name prefix reaches each of them.
+  # Agents and panes in their own matching scopes get these limits.
   # continue: the kernel stops one process, systemd leaves the rest running.
   for f in "$F_MEM_T3" "$F_MEM_TMUX"; do
     put "$f" 644 <<C
@@ -390,7 +400,7 @@ ExecStart=$LIBDIR/lib/postboot
 TimeoutStartSec=300
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectHome=yes
+ProtectHome=read-only
 ProtectSystem=strict
 ReadWritePaths=$VAR $PUB
 
@@ -451,6 +461,7 @@ load_manifest() {
     [[ -z $extra && $line == "$kind"$'\t'"$a${b:+$'\t'$b}" ]] && case $kind in
     linger) valid_user "$a" && [[ $b == yes || $b == no ]] && p=linger ;;
     panic) [[ -z $b && $a =~ ^(none|-?[0-9]+)$ ]] && p=panic ;;
+    tmp) [[ -z $b && $a =~ ^(stock|masked|own)$ ]] && p=tmp ;;
     mask) one_of "$a" "$(printf '%s.target\n' $TARGETS)" && one_of "$b" "${KNOWN_STATES// /$'\n'}" && p="mask $a" ;;
     did) [[ -z $b && $a =~ ^(linger|panic)$ ]] && p="did $a" ;;
     dir) [[ -z $b ]] && one_of "$a" "$dirs" && p="dir $a" ;;
@@ -481,6 +492,20 @@ restore() { # PATH: only onto an empty place; a rename, never a copy
   mv --no-copy -T "$ROOT$b" "$ROOT$1" && sync "$ROOT$(dirname "$1")"
 }
 
+# Install the runtime mask before removing our persistent one. If interrupted,
+# either the persistent link is still there or the runtime mask is already in place.
+keep_tmp_off() {
+  local info fs runtime=/run/systemd/system/tmp.mount
+  info=$(mount_info /tmp) && read -r fs _ <<<"$info" && [[ $fs =~ ^[a-zA-Z0-9._+-]+$ ]] ||
+    die "cannot tell where /tmp is mounted; reboot now before retrying uninstall"
+  [[ $fs != tmpfs && $fs != ramfs ]] || return 0
+  [[ $(readlink "$runtime") != /dev/null ]] || return 0
+  echo "  mask tmp.mount at runtime until reboot"
+  ((!DRY)) || return 0
+  systemctl --no-reload mask --runtime tmp.mount && [[ $(readlink "$runtime") == /dev/null ]] ||
+    die "the runtime mask of tmp.mount failed; reboot now before retrying uninstall"
+}
+
 cmd_uninstall() {
   local line kind a b user="" linger="" panic="" p now i dirs=() states=() backups=() head=() keep=()
   declare -A gone=() orig=()
@@ -504,7 +529,7 @@ cmd_uninstall() {
     case $kind in
     linger) user=$a linger=$b head+=("$line") ;;
     panic) panic=$a head+=("$line") ;;
-    mask) head+=("$line") ;;
+    mask | tmp) head+=("$line") ;;
     dir) dirs+=("$a") ;;
     state) states+=("$a") ;;
     backup) backups+=("$b") orig[$b]=$a ;;
@@ -542,6 +567,9 @@ cmd_uninstall() {
         # have stripped a newline someone added to the target
         [[ -L $ROOT$b ]] && cmp -s <(readlink -n "$ROOT$b") <(printf '%s' "$a")
       fi || { conflict "$b was changed after install; keeping it" "$line"; continue; }
+      if live && [[ $b == "$L_TMP" ]]; then
+        keep_tmp_off
+      fi
       act "remove $b" remove "$b"
       gone[$b]=1
       ;;

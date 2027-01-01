@@ -26,8 +26,8 @@ trap 'rm -f "$out"' EXIT
 rc=0
 STATIO_POSTBOOT=1 "$here/../bin/$NAME" check --json >"$out" || rc=$?
 case $rc:$(json_verdict "$out") in
-0:pass) verdict=passed ;;
-1:fail) verdict=failed ;;
+0:0:pass | 1:1:pass) verdict=passed ;;
+1:1:fail) verdict=failed ;;
 *) set_run boot=invalid; publish; die "the post-boot check did not complete" ;;
 esac
 result=$(python3 -I -c 'import json,sys

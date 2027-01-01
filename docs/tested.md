@@ -21,7 +21,8 @@ on a real machine. On a development machine a real systemd 261 loaded the limit 
 both scope names got the limit, a neighbouring scope did not, and the updater's own scope
 had none. With a small test limit, a process that went over it was stopped while the shell
 that started it went on. `systemd-tmpfiles` emptied a throwaway `/tmp` with `--boot` and
-left it alone without.
+left it alone without. Those experiments predate the current drop-in check and
+runtime mask changes. The current revision has sandbox coverage for those changes.
 
 Reported by the owner of that machine, not a recorded test: the power button powers it
 off. It also starts by itself when power returns; that is a firmware setting, not something

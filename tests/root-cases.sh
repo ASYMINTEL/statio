@@ -491,10 +491,11 @@ c_unit_text() {
   "$S" install --user $U --root "$r" >/dev/null || return 1
   net=$(cat "$r/etc/systemd/system/statio-net-repair.service")
   post=$(cat "$r/etc/systemd/system/statio-postboot.service")
-  for k in NoNewPrivileges=yes PrivateTmp=yes ProtectHome=yes ProtectSystem=strict; do
+  for k in NoNewPrivileges=yes PrivateTmp=yes ProtectSystem=strict; do
     has "$net" "$k" || return 1
     has "$post" "$k" || return 1
   done
+  has "$net" ProtectHome=yes && has "$post" ProtectHome=read-only || return 1
   has "$net" TimeoutStartSec=90 || return 1
   # ss must still see every process: nothing hides /proc or the PIDs
   hasnot "$net" PrivatePIDs && hasnot "$net" ProtectProc || return 1
@@ -628,12 +629,12 @@ c_agent_memory() {
   for d in t3code tmux-spawn; do
     f=$r/etc/systemd/user/$d-.scope.d/90-statio-memory.conf
     [[ $(cat "$f") == $'[Scope]\nMemoryMax=40%\nMemorySwapMax=20%\nOOMPolicy=continue' ]] || { cat "$f"; return 1; }
-    for v in infinity 0 0% 100% 400% -1 lots ''; do # a later file that lifts the limit
+    for v in infinity 100% ''; do # a later file that lifts the limit
       printf '[Scope]\nMemoryMax=%s\n' "$v" >"${f%/*}/95-mine.conf"
       out=$("$S" check --json --root "$r") && { echo "passed: $v"; return 1; }
-      fails_only "$out" agent-memory && has "$out" "$d: MemoryMax=${v:-unset}" || return 1
+      fails_only "$out" agent-memory && has "$out" "$d-.scope: MemoryMax=${v:-infinity}" || return 1
     done
-    for v in 60% 2.5G 3221225472 08G; do # another limit is fine
+    for v in 60% 2.5G 3221225472 08G 0 0% 400% -1 lots; do # another limit is fine
       printf '[Scope]\nMemoryMax=%s\n' "$v" >"${f%/*}/95-mine.conf"
       "$S" check --root "$r" >/dev/null || { echo "refused: $v"; return 1; }
     done
@@ -678,6 +679,83 @@ c_temp() {
   printf '#tmpfs /tmp tmpfs rw 0 0\n # tmpfs /tmp tmpfs\nUUID=1 /tmp2 ext4 rw 0 0\n' >"$r/etc/fstab"
   "$S" install --user $U --root "$r" >/dev/null || return 1
   [[ -L $r/etc/systemd/system/tmp.mount ]]
+}
+
+c_memory_dropin_precedence() {
+  local r f d out
+  r=$(mkroot fresh)
+  "$S" install --user $U --root "$r" >/dev/null || return 1
+  d=$r/etc/systemd/user/t3code-.scope.d
+  ok() { "$S" check --root "$r" >/dev/null; }
+  bad() { out=$("$S" check --json --root "$r") && return 1; fails_only "$out" agent-memory; }
+  # Absolute values above RAM, byte ordering, and a removed swap cap.
+  printf '[Scope]\nMemoryMax=999T\n' >"$d/90_a.conf"
+  LC_ALL=C bad || return 1
+  printf '[Scope]\nMemoryMax=infinity\n' >"$d/90_a.conf"
+  LC_ALL=C bad || return 1
+  printf '[Scope]\nMemoryMax=0.5G\nMemoryMax=0\nMemoryMax=8GiB\nMemoryMax=60%% # note\n' >"$d/90_a.conf"
+  ok || return 1
+  printf 'MemorySwapMax=infinity\n' >>"$d/90_a.conf"
+  bad || return 1
+  rm "$d/90_a.conf"
+  # Specificity overrides the parent, lookup paths override at equal
+  # specificity, and different basenames apply in byte order.
+  local etc=$r/etc/systemd/user usr=$r/usr/lib/systemd/user
+  local home=$r/home/tester/.config/systemd/user runtime=$r/run/user/1000/systemd/user.control
+  mkdir -p "$etc"/{scope.d,tmux-.scope.d} "$home/t3code-.scope.d" "$runtime/t3code-.scope.d" "$usr/t3code-claude-.scope.d"
+  printf 'tester:x:1000:1000::/home/tester:/bin/sh\n' >"$r/etc/passwd"
+  for f in "$etc/scope.d/95-all.conf" "$etc/tmux-.scope.d/95-tmux.conf" \
+    "$home/t3code-.scope.d/90-statio-memory.conf" "$runtime/t3code-.scope.d/90-statio-memory.conf" \
+    "$usr/t3code-claude-.scope.d/90-statio-memory.conf"; do
+    printf '[Scope]\nMemoryMax=infinity\n' >"$f"
+    bad || return 1
+    rm "$f"
+  done
+  ln -s /dev/null "$home/t3code-.scope.d/90-statio-memory.conf"
+  bad || return 1
+  rm "$home/t3code-.scope.d/90-statio-memory.conf"
+  ln -s /missing "$etc/scope.d/95-unreadable.conf"
+  bad || return 1
+  rm "$etc/scope.d/95-unreadable.conf"
+  ok
+}
+
+c_memory_rejected_lines() {
+  local r f v
+  r=$(mkroot fresh)
+  "$S" install --user $U --root "$r" >/dev/null || return 1
+  f=$r/etc/systemd/user/tmux-spawn-.scope.d/95-test.conf
+  for v in 0.5G lots '60% # note' 0 8g 8GiB; do
+    printf '[Scope]\nMemoryMax=%s\n' "$v" >"$f"
+    "$S" check --root "$r" >/dev/null || { echo "did not accept effective limit with MemoryMax=$v"; return 1; }
+  done
+}
+
+c_owner_tmp_offline() {
+  local r out
+  r=$(mkroot fresh)
+  printf 'tmpfs /tmp tmpfs rw 0 0\n' >"$r/etc/fstab"
+  "$S" install --user $U --root "$r" >/dev/null || return 1
+  rm "$r/etc/fstab" # ownership was decided at install
+  out=$("$S" check --root "$r") || { echo "$out"; return 1; }
+  has "$out" "set up by the owner; not managed"
+}
+
+c_tmp_owner_dropin() {
+  local r out
+  r=$(mkroot fresh)
+  mkdir "$r/etc/systemd/system/tmp.mount.d"
+  printf '[Mount]\nOptions=mode=1777,size=2G\n' >"$r/etc/systemd/system/tmp.mount.d/size.conf"
+  out=$("$S" install --user $U --root "$r") || return 1
+  has "$out" "left as it is" &&
+    [[ ! -e $r/etc/tmpfiles.d && ! -L $r/etc/systemd/system/tmp.mount ]] || return 1
+  local fresh before
+  fresh=$(mkroot fresh)
+  mkdir -p "$fresh/run/systemd/system"
+  ln -s /dev/null "$fresh/run/systemd/system/tmp.mount"
+  before=$(tree "$fresh")
+  out=$("$S" install --user $U --root "$fresh" 2>&1) && return 1
+  has "$out" "reboot first" && [[ $(tree "$fresh") == "$before" ]]
 }
 
 c_no_watchdog() {
@@ -1385,5 +1463,9 @@ t "scan: a crash of the scanner itself exits 2" c_scan_crash
 t "scan: a failing producer exits 2 and its message is not shown" c_scan_producers
 t "scan: a repo without commits passes; a failing history probe exits 2" c_scan_unborn
 t "scan: an input that cannot be read exits 2, no raw message" c_scan_reads
+t "effective memory and swap caps follow systemd drop-in order" c_memory_dropin_precedence
+t "fractional sizes work and rejected lines preserve the earlier cap" c_memory_rejected_lines
+t "owner /tmp passes under --root" c_owner_tmp_offline
+t "tmp.mount drop-in is owner setup" c_tmp_owner_dropin
 echo "root cases: $count"
 exit $fails

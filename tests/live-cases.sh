@@ -24,6 +24,9 @@ BOOT2=22222222-2222-2222-2222-222222222222
 line() { grep -nF -m1 -e "$1" "$STUBLOG" | cut -d: -f1; }
 all() { echo "$(tree /etc)$(tree /var/lib)$(tree /usr/local)"; }
 as_root() { FAKE_UID=0 "$@"; }
+# The suite reuses the same sandbox for different simulated boots.
+reboot_tmp() { rm -f /run/systemd/system/tmp.mount; }
+t() { test_case "$@"; reboot_tmp; }
 
 c_lookup_error() {
   local f
@@ -116,6 +119,7 @@ c_agent_memory_live() { # what the kernel enforces on running agents
   local out u=$STATIO_CGROUP_DIR/user.slice/user-1000.slice/user@1000.service/app.slice a b
   a=$u/app-t3code.slice/t3code-codex-0a1b.scope b=$u/tmux-spawn-0a-1b.scope
   mkdir -p "$a" "$b" "$u/other.scope"
+  echo 0 >"$a/memory.swap.max"; echo 0 >"$b/memory.swap.max"
   echo 1000000000 >"$a/memory.max"; echo 1000000000 >"$b/memory.max"; echo max >"$u/other.scope/memory.max"
   "$I" check >/dev/null || return 1
   for v in max 99999999999999999 "" junk; do
@@ -195,7 +199,9 @@ scenario() {
   done
   rm -f "${VAR:?}"/{run,pending} "${PUB:?}/last-boot-check.json"
   sed -i '/^state\t.*\/\(run\|pending\|last-boot-check.json\)$/d' $VAR/manifest
-  echo '{"schema_version": 1, "user": "tester", "run": null}' >$PUB/status.json
+  local setup
+  setup=$(awk -F '\t' '$1 == "tmp" { print $2 }' "$VAR/manifest")
+  printf '{"schema_version": 1, "user": "tester", "tmp_setup": "%s", "run": null}\n' "$setup" >"$PUB/status.json"
   printf '7,4.6.2\n' >"$STATE/snapshots"
   printf 'BOOT_IMAGE=/vmlinuz-linux-omarchy root=UUID=11112222 rootflags=subvol=@ rw noresume quiet loglevel=3\n' >/tmp/cmdline
   : >/tmp/store/entries
@@ -581,6 +587,7 @@ c_public_flock() { # an unprivileged reader can lock what it can open: it must n
   printf '7,4.6.2\n' >"$STATE/snapshots"
   out=$(TMUX=x timeout 20 "$I" update 2>&1) || { echo "$out"; return 1; }
   as_root timeout 20 "$I" uninstall || return 1
+  reboot_tmp
   as_root timeout 20 "$S" install --user tester
 }
 c_orphan_updater() { # kill the wrapper: the updater still holds the lock
@@ -847,6 +854,7 @@ c_late_state_file() { # not ours: kept by uninstall, and never overwritten by an
   [[ $(cat $PUB/last-boot-check.json) == mine && ! -e $VAR/run && ! -e $VAR/manifest ]] || return 1
   rm "${PUB:?}/last-boot-check.json"
   rmdir $PUB # it was kept with the file in it
+  reboot_tmp
   as_root "$S" install --user tester
 }
 
@@ -864,6 +872,7 @@ c_state_occupant() { # recorded before a crash, never written by us, then someon
   rm "${PUB:?}/last-boot-check.json" # moved away by its owner
   as_root "$S" uninstall >/dev/null || return 1
   [[ ! -e $VAR/manifest && ! -e $PUB ]] || return 1
+  reboot_tmp
   as_root "$S" install --user tester
 }
 
@@ -1072,6 +1081,7 @@ c_reinstall() { # install, uninstall, install again
   as_root "$S" install --user tester >/dev/null || return 1
   as_root "$I" uninstall >/dev/null || return 1
   [[ ! -e /run/statio ]] || return 1
+  reboot_tmp
   as_root "$S" install --user tester >/dev/null || return 1
   "$I" check >/dev/null || return 1
   as_root "$I" uninstall >/dev/null
@@ -1084,6 +1094,134 @@ c_two_installs() { # at once: exactly one wins
   wait $b || rb=1
   ((ra + rb == 1)) || { cat /tmp/a /tmp/b; return 1; }
   "$I" check >/dev/null && as_root "$I" uninstall
+}
+
+c_postboot_advisory() {
+  local out
+  armed || return 1
+  echo 'tmpfs 8000000000' >"$STATE/mnt-tmp"
+  printf '[Scope]\nMemoryMax=infinity\n' >/etc/systemd/user/t3code-.scope.d/95-test.conf
+  cpu acpi-cpufreq powersave 1000000 2000000
+  as_root "$POSTBOOT" || return 1
+  grep -qx boot=passed "$VAR/run"
+  local verdict=$?
+  out=$("$I" check --json) && return 1
+  rm /etc/systemd/user/t3code-.scope.d/95-test.conf "$STATE/mnt-tmp"
+  rm -rf "$STATIO_CPU_DIR"
+  ((verdict == 0)) || return 1
+  python3 -I -c 'import json, sys
+d = json.load(sys.stdin)
+assert not d["ok"]
+assert {c["id"] for c in d["checks"] if not c["ok"]} == {"agent-memory", "temp-on-disk", "cpu-speed"}' <<<"$out"
+}
+
+c_acp_coverage() {
+  local out d=$STATIO_CGROUP_DIR/user.slice/x/app.slice/t3code.service
+  mkdir -p "$d"/{t3-acp-one,t3-acp-two}
+  out=$("$I" check) || return 1
+  rm -r "$d"
+  has "$out" "2 running t3-acp-* cgroups not covered"
+}
+
+c_nested_agent_scope() {
+  local out rc
+  scenario
+  printf '0::/user.slice/x/t3code-codex-1.scope/child/deeper\n' >"$STATIO_PROC_CGROUP"
+  run
+  [[ $rc == 0 ]] && has "$(cat "$STUBLOG")" "systemd-run --user --scope"
+}
+
+c_cpu_userspace() {
+  local out rc=0 c
+  scenario
+  cpu intel_pstate userspace 4000000 4000000
+  mkdir "$STATIO_CPU_DIR/intel_pstate"
+  echo 1 >"$STATIO_CPU_DIR/intel_pstate/no_turbo"
+  echo 0 >"$STATIO_CPU_DIR/intel_pstate/turbo_pct"
+  for c in "$STATIO_CPU_DIR"/cpu*/cpufreq; do echo 800000 >"$c/scaling_setspeed"; done
+  out=$("$I" check --json) && rc=1
+  rm -rf "$STATIO_CPU_DIR"
+  ((rc == 0)) && fails_only "$out" cpu-speed && has "$out" "limited to 800 of 4000 MHz" &&
+    hasnot "$out" "turbo is off"
+}
+
+c_saved_subset() {
+  local out mode f=$PUB/last-boot-check.json
+  armed && as_root "$POSTBOOT" || return 1
+  cp "$f" /tmp/complete-boot-result
+  for mode in subset duplicate unknown; do
+    python3 -I - "$mode" "$f" <<'PYCODE' || return 1
+import json, sys
+mode, path = sys.argv[1:]
+with open("/tmp/complete-boot-result") as f:
+    d = json.load(f)
+if mode == "subset":
+    d["checks"] = [x for x in d["checks"] if x["id"] not in ("agent-memory", "temp-on-disk", "cpu-speed")]
+elif mode == "duplicate":
+    d["checks"].append(d["checks"][0])
+else:
+    d["checks"][0]["id"] = "unrecognized"
+with open(path, "w") as f:
+    json.dump(d, f, indent=1)
+PYCODE
+    if [[ $mode == subset ]]; then
+      "$I" check >/dev/null || return 1
+    else
+      out=$("$I" check --json) && return 1
+      fails_only "$out" last-update-boot && has "$out" "cannot be read" || return 1
+    fi
+  done
+  cp /tmp/complete-boot-result "$f"
+}
+
+c_runtime_tmp_mask() {
+  local out before p=/run/systemd/system/tmp.mount l=/etc/systemd/system/tmp.mount
+  local rc=0
+  : >"$STUBLOG"
+  out=$(as_root "$S" uninstall --dry-run) || return 1
+  has "$out" "mask tmp.mount at runtime" &&
+    [[ ! -L $p && -L $l ]] || return 1
+  : >"$STATE/tmp-mask-fails"
+  out=$(as_root "$S" uninstall 2>&1) && rc=1
+  rm "$STATE/tmp-mask-fails"
+  ((rc == 0)) && has "$out" "reboot now" && [[ -L $l && ! -L $p ]] &&
+    hasnot "$(cat "$STUBLOG")" "systemctl daemon-reload" || return 1
+  : >"$STATE/tmp-mask-kill"
+  FAKE_UID=0 "$S" uninstall >/tmp/interrupted-uninstall 2>&1 && return 1
+  rm "$STATE/tmp-mask-kill"
+  [[ -L $p && -L $l && -f $VAR/manifest ]] || return 1
+  : >"$STATE/tmp-reload-kill"
+  FAKE_UID=0 "$S" uninstall >/tmp/interrupted-reload 2>&1 && return 1
+  rm "$STATE/tmp-reload-kill"
+  [[ -L $p && ! -L $l && -f $VAR/manifest ]] || return 1
+  as_root "$S" uninstall || return 1
+  [[ -L $p && ! -L $l && ! -e $VAR/manifest ]] || return 1
+  [[ $(line "mask --runtime tmp.mount") -lt $(line "systemctl daemon-reload") ]] || return 1
+  before=$(all)
+  out=$(as_root "$S" install --user tester 2>&1) && return 1
+  has "$out" "reboot first" && [[ $(all) == "$before" ]] || return 1
+  reboot_tmp
+  # A pre-existing permanent mask must survive without a runtime replacement.
+  mkdir -p "${l%/*}"
+  ln -s /dev/null "$l"
+  as_root "$S" install --user tester >/dev/null && as_root "$S" uninstall >/dev/null &&
+    [[ -L $l && ! -L $p ]] || return 1
+  rm "$l"
+  as_root "$S" install --user tester >/dev/null
+}
+
+c_owner_tmp_live() {
+  local out rc=0
+  as_root "$S" uninstall >/dev/null || return 1
+  reboot_tmp
+  echo 'tmpfs /tmp tmpfs rw 0 0' >/etc/fstab
+  as_root "$S" install --user tester >/dev/null || return 1
+  echo 'tmpfs 8000000000' >"$STATE/mnt-tmp"
+  out=$("$I" check) || rc=$?
+  as_root "$S" uninstall >/dev/null || return 1
+  rm /etc/fstab "$STATE/mnt-tmp"
+  as_root "$S" install --user tester >/dev/null || return 1
+  ((rc == 0)) && has "$out" "set up by the owner; not managed"
 }
 
 t "live: unreadable or contradictory prior state aborts before any change" c_lookup_error
@@ -1143,6 +1281,13 @@ t "killed at any write while arming or checking: never a false pass" c_crash_sta
 t "killed at any write while starting: the previous pass is not shown" c_crash_start
 t "a state file that appears after install is kept" c_late_state_file
 t "someone else's file at a recorded state path is kept, by update and uninstall" c_state_occupant
+t "advisory failures do not fail the update" c_postboot_advisory
+t "ACP cgroups are counted without failing" c_acp_coverage
+t "updater leaves a scope from a descendant cgroup" c_nested_agent_scope
+t "userspace set speed and CPU without turbo" c_cpu_userspace
+t "saved subset passes; duplicate and unknown fail" c_saved_subset
+t "runtime mask survives interrupted uninstall and blocks reinstall" c_runtime_tmp_mask
+t "owner /tmp passes live even in RAM" c_owner_tmp_live
 t "live uninstall: masks, linger, no stop, changed panic left" c_uninstall
 t "live uninstall restores kernel.panic when unchanged" c_uninstall_panic
 t "install refuses a taken unit name or runtime directory" c_taken_names

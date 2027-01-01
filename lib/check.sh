@@ -1,5 +1,6 @@
 # check / status. JSON shape: docs/check-json.md
 SCHEMA_VERSION=1
+POSTBOOT_ADVISORY="agent-memory temp-on-disk cpu-speed"
 CHECK_IDS="sleep-targets-masked sleep-config logind-awake power-key polkit-rule linger watchdog panic net-repair-timer tailscale-running agent-memory temp-on-disk cpu-speed last-update-boot"
 IDS=() OKS=() DETAILS=()
 
@@ -18,15 +19,14 @@ probe() {
 # Last value of KEY in the file's own section, across a config and its drop-ins.
 # sysctl files have no sections: a [Section] line there is junk, not a scope.
 # ponytail: root mode reads only $ROOT/etc, not vendor drop-ins in /usr/lib.
-conf_text() { # sleep|logind|system|sysctl|PREFIX.scope
+conf_text() { # sleep|logind|system|sysctl
   local f files
-  if live && [[ $1 != sysctl && $1 != *.scope ]]; then
+  if live && [[ $1 != sysctl ]]; then
     systemd-analyze cat-config "systemd/$1.conf" 2>/dev/null
     return
   fi
   case $1 in
   sysctl) files=(/etc/sysctl.d/) ;;
-  *.scope) files=("/etc/systemd/user/$1.d/") ;;
   *) files=("/etc/systemd/$1.conf" "/etc/systemd/$1.conf.d/") ;;
   esac
   for f in "${files[@]}"; do
@@ -47,9 +47,9 @@ conf_text() { # sleep|logind|system|sysctl|PREFIX.scope
     done
   done
 }
-conf_get() { # sleep|logind|system|sysctl|PREFIX.scope KEY
+conf_get() { # sleep|logind|system|sysctl KEY
   local text section=""
-  case $1 in sleep) section=Sleep ;; logind) section=Login ;; system) section=Manager ;; *.scope) section=Scope ;; esac
+  case $1 in sleep) section=Sleep ;; logind) section=Login ;; system) section=Manager ;; esac
   text=$(conf_text "$1") || { echo unreadable; return 0; }
   awk -v k="$2" -v want="$section" '
     function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
@@ -150,36 +150,210 @@ check_tailscale() {
     result tailscale-running 1 "BackendState is ${s:-unreadable}"
 }
 
-is_limit() { # a MemoryMax= value that limits anything
-  local n
-  [[ $1 =~ ^([0-9]{1,15})(\.[0-9]+)?([KMGT%]?)$ ]] || return 1
-  n=$((10#${BASH_REMATCH[1]}))
-  ((n > 0)) && { [[ ${BASH_REMATCH[3]} != % ]] || ((n < 100)); }
+# Ask the installed user's running manager for its actual lookup path. Offline,
+# use systemd's default search order for the home and UID in the target tree.
+agent_settings() {
+  python3 -I - "$ROOT" "$1" "$2" <<'PYCODE'
+import json, os, pwd, re, stat, subprocess, sys
+from fractions import Fraction
+from pathlib import Path
+
+root, user, ram = sys.argv[1:]
+ram = int(ram)
+keys = ("MemoryMax", "MemorySwapMax")
+scope = re.compile(r"(?:t3code|tmux-spawn)-[A-Za-z0-9:_.\\-]*[.]scope")
+
+def directory(path):
+    # Under --root, never traverse a link out of the target tree.
+    p = Path(root + path)
+    if root:
+        for part in (*reversed(p.parents), p):
+            if part.is_symlink():
+                raise ValueError(f"symlink in {path}")
+    return p
+
+def entries(path):
+    try:
+        return list(path.iterdir())
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
+        return []
+
+def unit_paths():
+    if not user:
+        raise ValueError("installed user is unknown")
+    if not root:
+        command = ["busctl", "--user", "--json=short"]
+        # A system post-boot service has no user bus in its environment.
+        if pwd.getpwuid(os.geteuid()).pw_name != user:
+            command += [f"--machine={user}@.host"]
+        raw = subprocess.check_output(command + [
+            "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager", "UnitPath"], stderr=subprocess.DEVNULL)
+        paths = json.loads(raw)["data"]
+        if os.geteuid() == 0:
+            owner = pwd.getpwnam(user)
+            os.initgroups(user, owner.pw_gid)
+            os.setgid(owner.pw_gid)
+            os.setuid(owner.pw_uid)
+    else:
+        passwd = directory("/etc/passwd")
+        home, uid = f"/home/{user}", ""
+        if passwd.exists():
+            if not stat.S_ISREG(passwd.stat().st_mode):
+                raise ValueError("invalid target passwd file")
+            for line in passwd.read_text().splitlines():
+                fields = line.split(":")
+                if fields[0] == user:
+                    uid, home = fields[2], fields[5]
+                    if not uid.isascii() or not uid.isdecimal():
+                        raise ValueError("invalid target UID")
+                    break
+        env = {"PATH": os.environ["PATH"], "HOME": home, "LC_ALL": "C"}
+        if uid:
+            env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+        paths = subprocess.check_output(["systemd-analyze", "--user", "unit-paths"],
+                                        env=env, text=True).splitlines()
+    if not paths or any(not p.startswith("/") or ".." in Path(p).parts for p in paths):
+        raise ValueError("invalid user unit search path")
+    return paths
+
+def limit(key, value):
+    if value in ("", "infinity"):
+        return ram
+    if re.fullmatch(r"[0-9]+(?:[.][0-9]{1,2})?%", value):
+        percent = Fraction(value[:-1])
+        if percent > 100:
+            return None
+        n = int(ram * percent / 100)
+    else:
+        # parse_size() accepts descending binary units and a fractional part.
+        rest, n, previous = value, 0, 7
+        while rest:
+            match = re.match(r"[+]?(\d+(?:[.]\d*)?)\s*([BKMGTPE]?)", rest, re.ASCII)
+            if not match:
+                return None
+            number, unit = match.groups()
+            power = "BKMGTPE".index(unit or "B")
+            if power >= previous:
+                return None
+            previous = power
+            n += int(Fraction(number.rstrip(".")) * 1024 ** power)
+            rest = rest[match.end():].lstrip()
+    if n >= 2**64 - 1 or (n == 0 and key == "MemoryMax"):
+        return None
+    return n
+
+def assignments(path):
+    if path.is_symlink():
+        if os.readlink(path) == "/dev/null":
+            return
+        raise ValueError(f"unreadable drop-in link: {path.name}")
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"not a regular drop-in: {path.name}")
+    section = pending = ""
+    with path.open(encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith(("#", ";")):
+                continue
+            if line.endswith("\\"):
+                pending += line[:-1] + " "
+                continue
+            line, pending = pending + line, ""
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == "Scope":
+                key, separator, value = line.partition("=")
+                if separator and key.strip() in keys:
+                    yield key.strip(), value.strip()
+
+try:
+    # Include one representative for each branch of the name hierarchy plus
+    # the two generic families. A more specific drop-in can change either cap.
+    names = {"t3code-.scope", "tmux-spawn-.scope"}
+    by_directory = {}
+    for path in unit_paths():
+        for entry in entries(directory(path)):
+            name = entry.name.removesuffix(".d")
+            if entry.name == name or not (name in ("scope", "tmux-.scope") or scope.fullmatch(name)):
+                continue
+            if scope.fullmatch(name):
+                names.add(name)
+            files = by_directory.setdefault(name, {})
+            for conf in entries(directory(path.rstrip("/") + "/" + entry.name)):
+                if conf.name.endswith(".conf"):
+                    files.setdefault(conf.name, conf)
+
+    for name in sorted(names):
+        stem = name.removesuffix(".scope")
+        hierarchy = [name] + [stem[:i+1] + ".scope" for i in reversed(range(len(stem)-1))
+                              if stem[i] == "-"] + ["scope"]
+        files = {}
+        for level in hierarchy:
+            for basename, path in by_directory.get(level, {}).items():
+                files.setdefault(basename, path)
+        values = {key: (ram, "unset") for key in keys}
+        for basename in sorted(files, key=os.fsencode):
+            for key, value in assignments(files[basename]):
+                n = limit(key, value)
+                if n is not None:
+                    values[key] = n, value or "infinity"
+        for key, (n, value) in values.items():
+            if n >= ram:
+                sys.exit(f"{name}: {key}={value} does not cap usage below RAM")
+except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+    sys.exit(f"cannot read user scope drop-ins: {exc}")
+PYCODE
 }
 
-# The settings first, then what the kernel enforces on every agent running now.
 check_agent_memory() {
-  local kind got max ram dirs d bad="" loose=0 cg=${STATIO_CGROUP_DIR:-/sys/fs/cgroup}/user.slice
-  for kind in t3code tmux-spawn; do
-    got=$(conf_get "$kind-.scope" MemoryMax)
-    is_limit "$got" || bad+="$kind: MemoryMax=${got:-unset} "
-  done
-  if live && [[ -z $bad ]]; then
-    ram=$(awk '$1 == "MemTotal:" { print $2 * 1024 }' /proc/meminfo)
-    dirs=$(find "$cg" -type d \( -name 't3code-*.scope' -o -name 'tmux-spawn-*.scope' \) 2>/dev/null) || true
+  local user=$1 max swap ram dirs d bad="" detail count=0 loose=0 acp=0
+  local cg=${STATIO_CGROUP_DIR:-/sys/fs/cgroup}/user.slice
+  ram=$(awk '$1 == "MemTotal:" { printf "%.0f\n", $2 * 1024 }' /proc/meminfo)
+  if ! is_bytes "$ram" || ((ram == 0)); then
+    result agent-memory 1 "cannot read MemTotal"
+    return
+  fi
+  detail=$(agent_settings "$user" "$ram" 2>&1) || bad=$detail
+  if live && [[ -d $cg ]]; then
+    dirs=$(find "$cg" -type d \( -name 't3code-*.scope' -o -name 'tmux-spawn-*.scope' \
+      -o -path '*/t3code.service/t3-acp-*' -name 't3-acp-*' \) 2>/dev/null) ||
+      bad+="; cannot read all running cgroups"
     while IFS= read -r d; do
       [[ -n $d ]] || continue
+      if [[ ${d##*/} == t3-acp-* ]]; then
+        acp=$((acp + 1))
+        continue
+      fi
       max=$(cat "$d/memory.max" 2>/dev/null) || max=""
+      swap=$(cat "$d/memory.swap.max" 2>/dev/null) || swap=""
       [[ -d $d ]] || continue # it ended while we looked
-      is_bytes "$max" && ((max < ram)) || loose=$((loose + 1))
+      count=$((count + 1))
+      if ! is_bytes "$max" || ! is_bytes "$swap" || ((10#$max == 0 || 10#$max >= ram || 10#$swap >= ram)); then
+        loose=$((loose + 1))
+      fi
     done <<<"$dirs"
-    ((loose == 0)) || bad="$loose running without a limit; agents started before the install get one after a reboot"
   fi
-  result agent-memory ${#bad} "${bad:-every T3 Code agent and tmux pane has a limit}"
+  ((loose == 0)) || bad+="; $loose running without a limit or with unreadable limits"
+  detail="configured memory and swap caps verified"
+  if live; then
+    detail+="; $count running scopes checked; $acp running t3-acp-* cgroups not covered"
+  fi
+  if [[ -n $bad ]]; then
+    result agent-memory 1 "${bad#; }${detail#configured memory and swap caps verified}"
+  else
+    result agent-memory 0 "$detail"
+  fi
 }
 
 check_temp() {
   local type="" free=""
+  if [[ $(summary_get tmp_setup || true) == own ]]; then
+    result temp-on-disk 0 "set up by the owner; not managed"
+    return
+  fi
   if ! live; then
     [[ $(tmp_setup || true) == masked ]] && result temp-on-disk 0 "tmp.mount is masked" ||
       result temp-on-disk 1 "tmp.mount is not masked"
@@ -187,7 +361,7 @@ check_temp() {
   fi
   read -r type free < <(mount_info /tmp) || true
   if [[ $type == tmpfs || $type == ramfs ]]; then
-    result temp-on-disk 1 "/tmp is in RAM (reboot after install; a /tmp line in /etc/fstab is left alone)"
+    result temp-on-disk 1 "/tmp is in RAM (reboot after install)"
   elif ! is_bytes "$free"; then
     result temp-on-disk 1 "cannot read where /tmp is"
   elif ((free < TMP_MIN_GIB << 30)); then
@@ -201,7 +375,7 @@ check_temp() {
 # not the name of a power profile: with some drivers a profile changes nothing.
 # Changes nothing itself.
 check_cpu() {
-  local d=${STATIO_CPU_DIR:-/sys/devices/system/cpu} c driver governor epp max top n=0 bad=""
+  local d=${STATIO_CPU_DIR:-/sys/devices/system/cpu} c driver governor epp max top steps turbo=unknown turbo_pct n=0 bad=""
   live || { result cpu-speed 0 "not checked under --root"; return; }
   add() { [[ "; $bad" == *"; $1; "* ]] || bad+="$1; "; }
   first() { local w=""; read -r w _ 2>/dev/null <"$1" || true; echo "$w"; } # first word, or nothing
@@ -214,17 +388,27 @@ check_cpu() {
     # pins the lowest speed.
     [[ $governor != powersave || $driver == intel_pstate || $driver == amd-pstate-epp ]] ||
       add "governor is powersave"
-    [[ $epp != power ]] || add "energy preference is power"
+    [[ $epp != power && $epp != 255 ]] || add "energy preference is power"
     # acpi-cpufreq lists its steps, and its top step sits below the turbo speed
     # in cpuinfo_max_freq although the CPU does reach turbo.
     max=$(first "$c/scaling_max_freq")
-    top=$(tr -s ' ' '\n' 2>/dev/null <"$c/scaling_available_frequencies" | sort -n | tail -1) || true
-    [[ -n $top ]] || top=$(first "$c/cpuinfo_max_freq")
+    [[ $governor != userspace ]] || max=$(first "$c/scaling_setspeed")
+    top=$(first "$c/cpuinfo_max_freq")
+    steps=$(tr -s ' ' '\n' 2>/dev/null <"$c/scaling_available_frequencies" | sort -n | tail -1) || true
+    if [[ $driver == acpi-cpufreq ]] && is_bytes "$steps" && is_bytes "$top"; then
+      ((top <= steps)) || turbo=yes
+      [[ $turbo != unknown ]] || turbo=no
+      top=$steps
+    fi
     if ! is_bytes "$max" || ! is_bytes "$top"; then add "speed limit cannot be read"
     elif ((max < top)); then add "speed is limited to $((max / 1000)) of $((top / 1000)) MHz"
     fi
   done
-  [[ $(first "$d/cpufreq/boost") != 0 && $(first "$d/intel_pstate/no_turbo") != 1 ]] || add "turbo is off"
+  turbo_pct=$(first "$d/intel_pstate/turbo_pct")
+  if [[ $(first "$d/intel_pstate/no_turbo") == 1 && $turbo_pct != 0 ]] ||
+    [[ $(first "$d/cpufreq/boost") == 0 && $turbo != no ]]; then
+    add "turbo is off"
+  fi
   max=$(first "$d/intel_pstate/max_perf_pct")
   [[ -z $max || $max == 100 ]] || add "intel_pstate is limited to $max%"
   if [[ -n $bad ]]; then result cpu-speed 1 "${bad%; }"
@@ -244,7 +428,8 @@ with open(sys.argv[1]) as f:
 assert type(d["schema_version"]) is int and d["schema_version"] == 1
 run = d["run"]
 assert type(d["user"]) is str and (run is None or type(run) is dict)
-v = d["user"] if sys.argv[2] == "user" else "" if run is None else run[sys.argv[2]]
+key = sys.argv[2]
+v = d.get(key, "") if key in ("user", "tmp_setup") else "" if run is None else run[key]
 assert type(v) is str and (run is None or run["status"])
 print(v)
 PY
@@ -258,21 +443,28 @@ installed_user() {
 
 # With a run id and the boot id at arming, the result must also belong to that
 # run and to a later boot.
-json_verdict() { # FILE [RUN-ID ARMED-BOOT] -> pass | fail | stale | invalid
+json_verdict() { # FILE [RUN-ID ARMED-BOOT] -> CHECK-EXIT:BOOT-VERDICT or BOOT-VERDICT
   local v
-  v=$(python3 -I - "$1" "$#" "${2:-}" "${3:-}" $CHECK_IDS 2>/dev/null <<'PY'
+  v=$(python3 -I - "$1" "$#" "${2:-}" "${3:-}" "$POSTBOOT_ADVISORY" $CHECK_IDS 2>/dev/null <<'PY'
 import json, re, sys
-path, argc, run, armed, *ids = sys.argv[1:]
+path, argc, run, armed, advisory, *ids = sys.argv[1:]
 try:
     with open(path) as f:
         d = json.load(f)
     c = d["checks"]
     assert type(d["schema_version"]) is int and d["schema_version"] == 1
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", d["checked_at"])
-    assert sorted(x["id"] for x in c) == sorted(ids)
+    assert type(c) is list
+    seen = {x["id"] for x in c}
+    assert seen and len(seen) == len(c) and seen <= set(ids)
+    if argc == "1":
+        assert seen == set(ids)
     assert all(type(x["ok"]) is bool and type(x["detail"]) is str for x in c)
     assert type(d["ok"]) is bool and d["ok"] == all(x["ok"] for x in c)
-    word = "pass" if d["ok"] else "fail"
+    boot_ok = all(x["ok"] for x in c if x["id"] not in advisory.split())
+    word = "pass" if boot_ok else "fail"
+    if argc == "1":
+        word = f'{0 if d["ok"] else 1}:{word}'
     if argc != "1":
         assert re.fullmatch("[0-9a-f-]{36}", d["boot_id"])
         if not run or d["run_id"] != run or not armed or d["boot_id"] == armed:
@@ -368,7 +560,7 @@ run_checks() {
   fi && result net-repair-timer 0 "enabled" || result net-repair-timer 1 "timer not enabled and active"
 
   check_tailscale
-  check_agent_memory
+  check_agent_memory "$user"
   check_temp
   check_cpu
   check_last_update
@@ -408,7 +600,10 @@ print_text() {
   local i
   for i in "${!IDS[@]}"; do
     if [[ ${OKS[i]} == true ]]; then
-      echo "ok    ${IDS[i]}"
+      case ${IDS[i]} in
+      agent-memory | temp-on-disk) echo "ok    ${IDS[i]}: ${DETAILS[i]}" ;;
+      *) echo "ok    ${IDS[i]}" ;;
+      esac
     else
       echo "FAIL  ${IDS[i]}: ${DETAILS[i]}"
     fi
