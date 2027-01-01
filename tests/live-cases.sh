@@ -1115,6 +1115,17 @@ assert not d["ok"]
 assert {c["id"] for c in d["checks"] if not c["ok"]} == {"agent-memory", "temp-on-disk", "cpu-speed"}' <<<"$out"
 }
 
+c_memory_linked_dropin() {
+  local out rc=0 l=/etc/systemd/user/tmux-spawn-.scope.d/95-link.conf
+  printf '[Scope]\nMemoryMax=1G\n' >/tmp/linked.conf
+  ln -s /tmp/linked.conf "$l"
+  "$I" check >/dev/null || rc=1
+  printf '[Scope]\nMemoryMax=infinity\n' >/tmp/linked.conf
+  out=$("$I" check --json) && rc=1
+  rm "$l" /tmp/linked.conf
+  ((rc == 0)) && fails_only "$out" agent-memory
+}
+
 c_acp_coverage() {
   local out d=$STATIO_CGROUP_DIR/user.slice/x/app.slice/t3code.service
   mkdir -p "$d"/{t3-acp-one,t3-acp-two}
@@ -1149,7 +1160,7 @@ c_saved_subset() {
   local out mode f=$PUB/last-boot-check.json
   armed && as_root "$POSTBOOT" || return 1
   cp "$f" /tmp/complete-boot-result
-  for mode in subset duplicate unknown; do
+  for mode in subset advisory duplicate unknown; do
     python3 -I - "$mode" "$f" <<'PYCODE' || return 1
 import json, sys
 mode, path = sys.argv[1:]
@@ -1157,6 +1168,8 @@ with open("/tmp/complete-boot-result") as f:
     d = json.load(f)
 if mode == "subset":
     d["checks"] = [x for x in d["checks"] if x["id"] not in ("agent-memory", "temp-on-disk", "cpu-speed")]
+elif mode == "advisory":
+    d["checks"] = [x for x in d["checks"] if x["id"] in ("agent-memory", "temp-on-disk", "cpu-speed")]
 elif mode == "duplicate":
     d["checks"].append(d["checks"][0])
 else:
@@ -1282,6 +1295,7 @@ t "killed at any write while starting: the previous pass is not shown" c_crash_s
 t "a state file that appears after install is kept" c_late_state_file
 t "someone else's file at a recorded state path is kept, by update and uninstall" c_state_occupant
 t "advisory failures do not fail the update" c_postboot_advisory
+t "a linked drop-in is followed on the live system" c_memory_linked_dropin
 t "ACP cgroups are counted without failing" c_acp_coverage
 t "updater leaves a scope from a descendant cgroup" c_nested_agent_scope
 t "userspace set speed and CPU without turbo" c_cpu_userspace

@@ -3,8 +3,8 @@
 `statio check --json` prints this object. `last-boot-check.json`,
 written under `/var/lib/statio-status/` by the post-boot unit, has the same shape and
 version, plus `run_id` (string, the update it belongs to) and `boot_id` (string, the
-boot it ran on). Both must fit the last update. Saved results may contain a nonempty subset of
-known check IDs. Duplicate and unknown IDs are rejected.
+boot it ran on). Both must fit the last update. Saved results may lack only
+`agent-memory`, `temp-on-disk` and `cpu-speed`. Duplicate and unknown IDs are rejected.
 
 `agent-memory`, `temp-on-disk` and `cpu-speed` still affect the JSON `ok` field and
 the exit status of `statio check`. The post-boot unit saves the full result, then

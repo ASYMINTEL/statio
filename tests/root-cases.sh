@@ -698,17 +698,24 @@ c_memory_dropin_precedence() {
   printf 'MemorySwapMax=infinity\n' >>"$d/90_a.conf"
   bad || return 1
   rm "$d/90_a.conf"
-  # Specificity overrides the parent, lookup paths override at equal
-  # specificity, and different basenames apply in byte order.
+  # For one basename the earlier lookup path wins, then the longer name.
+  # Different basenames apply in byte order.
   local etc=$r/etc/systemd/user usr=$r/usr/lib/systemd/user
   local home=$r/home/tester/.config/systemd/user runtime=$r/run/user/1000/systemd/user.control
   mkdir -p "$etc"/{scope.d,tmux-.scope.d} "$home/t3code-.scope.d" "$runtime/t3code-.scope.d" "$usr/t3code-claude-.scope.d"
   printf 'tester:x:1000:1000::/home/tester:/bin/sh\n' >"$r/etc/passwd"
+  mkdir -p "$home"/{tmux-.scope.d,scope.d} "$etc/t3code-claude-.scope.d"
   for f in "$etc/scope.d/95-all.conf" "$etc/tmux-.scope.d/95-tmux.conf" \
     "$home/t3code-.scope.d/90-statio-memory.conf" "$runtime/t3code-.scope.d/90-statio-memory.conf" \
-    "$usr/t3code-claude-.scope.d/90-statio-memory.conf"; do
-    printf '[Scope]\nMemoryMax=infinity\n' >"$f"
-    bad || return 1
+    "$home/tmux-.scope.d/90-statio-memory.conf" "$etc/t3code-claude-.scope.d/90-statio-memory.conf"; do
+    printf '[Scope]\nMemoryMax=infinity\nMemorySwapMax=infinity\n' >"$f"
+    bad || { echo "passed with $f"; return 1; }
+    rm "$f"
+  done
+  # Same basename, but statio's file ranks first.
+  for f in "$usr/t3code-claude-.scope.d/90-statio-memory.conf" "$home/scope.d/90-statio-memory.conf"; do
+    printf '[Scope]\nMemoryMax=infinity\nMemorySwapMax=infinity\n' >"$f"
+    ok || { echo "failed with $f"; return 1; }
     rm "$f"
   done
   ln -s /dev/null "$home/t3code-.scope.d/90-statio-memory.conf"
@@ -728,6 +735,14 @@ c_memory_rejected_lines() {
   for v in 0.5G lots '60% # note' 0 8g 8GiB; do
     printf '[Scope]\nMemoryMax=%s\n' "$v" >"$f"
     "$S" check --root "$r" >/dev/null || { echo "did not accept effective limit with MemoryMax=$v"; return 1; }
+  done
+  for v in +100% 1000‰ 10000‱ '999999999999999B 1' $'infinity\n[Bad\nMemoryMax=40%'; do
+    printf '[Scope]\nMemoryMax=%s\n' "$v" >"$f"
+    "$S" check --root "$r" >/dev/null && { echo "passed without a limit: MemoryMax=$v"; return 1; }
+  done
+  for v in +40% 400‰ 4000‱ '1G 1B 1'; do
+    printf '[Scope]\nMemoryMax=infinity\nMemoryMax=%s\n' "$v" >"$f"
+    "$S" check --root "$r" >/dev/null || { echo "did not read MemoryMax=$v"; return 1; }
   done
 }
 

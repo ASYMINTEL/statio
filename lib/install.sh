@@ -497,7 +497,7 @@ restore() { # PATH: only onto an empty place; a rename, never a copy
 keep_tmp_off() {
   local info fs runtime=/run/systemd/system/tmp.mount
   info=$(mount_info /tmp) && read -r fs _ <<<"$info" && [[ $fs =~ ^[a-zA-Z0-9._+-]+$ ]] ||
-    die "cannot tell where /tmp is mounted; reboot now before retrying uninstall"
+    die "cannot tell where /tmp is mounted; run uninstall again from the source checkout"
   [[ $fs != tmpfs && $fs != ramfs ]] || return 0
   [[ $(readlink "$runtime") != /dev/null ]] || return 0
   echo "  mask tmp.mount at runtime until reboot"

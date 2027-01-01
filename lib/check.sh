@@ -190,7 +190,7 @@ def unit_paths():
             command += [f"--machine={user}@.host"]
         raw = subprocess.check_output(command + [
             "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager", "UnitPath"], stderr=subprocess.DEVNULL)
+            "org.freedesktop.systemd1.Manager", "UnitPath"], stderr=subprocess.DEVNULL, timeout=20)
         paths = json.loads(raw)["data"]
         if os.geteuid() == 0:
             owner = pwd.getpwnam(user)
@@ -222,24 +222,25 @@ def unit_paths():
 def limit(key, value):
     if value in ("", "infinity"):
         return ram
-    if re.fullmatch(r"[0-9]+(?:[.][0-9]{1,2})?%", value):
-        percent = Fraction(value[:-1])
-        if percent > 100:
+    if re.fullmatch(r"[+]?[0-9]+(?:(?:[.][0-9]{1,2})?%|(?:[.][0-9])?‰|‱)", value):
+        share = Fraction(value[:-1]) / {"%": 100, "‰": 1000, "‱": 10000}[value[-1]]
+        if share > 1:
             return None
-        n = int(ram * percent / 100)
+        n = int(ram * share)
     else:
         # parse_size() accepts descending binary units and a fractional part.
+        # A number without a unit ranks below B.
         rest, n, previous = value, 0, 7
         while rest:
             match = re.match(r"[+]?(\d+(?:[.]\d*)?)\s*([BKMGTPE]?)", rest, re.ASCII)
             if not match:
                 return None
             number, unit = match.groups()
-            power = "BKMGTPE".index(unit or "B")
-            if power >= previous:
+            rank = "BKMGTPE".index(unit) if unit else -1
+            if rank >= previous:
                 return None
-            previous = power
-            n += int(Fraction(number.rstrip(".")) * 1024 ** power)
+            previous = rank
+            n += int(Fraction(number.rstrip(".")) * 1024 ** max(rank, 0))
             rest = rest[match.end():].lstrip()
     if n >= 2**64 - 1 or (n == 0 and key == "MemoryMax"):
         return None
@@ -249,7 +250,8 @@ def assignments(path):
     if path.is_symlink():
         if os.readlink(path) == "/dev/null":
             return
-        raise ValueError(f"unreadable drop-in link: {path.name}")
+        if root: # it could lead out of the target tree
+            raise ValueError(f"unreadable drop-in link: {path.name}")
     if not stat.S_ISREG(path.stat().st_mode):
         raise ValueError(f"not a regular drop-in: {path.name}")
     section = pending = ""
@@ -262,7 +264,9 @@ def assignments(path):
                 pending += line[:-1] + " "
                 continue
             line, pending = pending + line, ""
-            if line.startswith("[") and line.endswith("]"):
+            if line.startswith("["):
+                if not line.endswith("]"):
+                    return # systemd stops reading the file here
                 section = line[1:-1]
             elif section == "Scope":
                 key, separator, value = line.partition("=")
@@ -273,15 +277,16 @@ try:
     # Include one representative for each branch of the name hierarchy plus
     # the two generic families. A more specific drop-in can change either cap.
     names = {"t3code-.scope", "tmux-spawn-.scope"}
-    by_directory = {}
-    for path in unit_paths():
+    found = {} # (directory, name) -> {basename: path}
+    paths = unit_paths()
+    for path in paths:
         for entry in entries(directory(path)):
             name = entry.name.removesuffix(".d")
             if entry.name == name or not (name in ("scope", "tmux-.scope") or scope.fullmatch(name)):
                 continue
             if scope.fullmatch(name):
                 names.add(name)
-            files = by_directory.setdefault(name, {})
+            files = found.setdefault((path, name), {})
             for conf in entries(directory(path.rstrip("/") + "/" + entry.name)):
                 if conf.name.endswith(".conf"):
                     files.setdefault(conf.name, conf)
@@ -289,11 +294,13 @@ try:
     for name in sorted(names):
         stem = name.removesuffix(".scope")
         hierarchy = [name] + [stem[:i+1] + ".scope" for i in reversed(range(len(stem)-1))
-                              if stem[i] == "-"] + ["scope"]
+                              if stem[i] == "-"]
+        # For one basename the earlier directory wins, then the longer name.
+        # The type-wide scope.d ranks below all of them.
         files = {}
-        for level in hierarchy:
-            for basename, path in by_directory.get(level, {}).items():
-                files.setdefault(basename, path)
+        for key in [(p, level) for p in paths for level in hierarchy] + [(p, "scope") for p in paths]:
+            for basename, conf in found.get(key, {}).items():
+                files.setdefault(basename, conf)
         values = {key: (ram, "unset") for key in keys}
         for basename in sorted(files, key=os.fsencode):
             for key, value in assignments(files[basename]):
@@ -303,7 +310,7 @@ try:
         for key, (n, value) in values.items():
             if n >= ram:
                 sys.exit(f"{name}: {key}={value} does not cap usage below RAM")
-except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+except Exception as exc:
     sys.exit(f"cannot read user scope drop-ins: {exc}")
 PYCODE
 }
@@ -319,8 +326,7 @@ check_agent_memory() {
   detail=$(agent_settings "$user" "$ram" 2>&1) || bad=$detail
   if live && [[ -d $cg ]]; then
     dirs=$(find "$cg" -type d \( -name 't3code-*.scope' -o -name 'tmux-spawn-*.scope' \
-      -o -path '*/t3code.service/t3-acp-*' -name 't3-acp-*' \) 2>/dev/null) ||
-      bad+="; cannot read all running cgroups"
+      -o -path '*/t3code.service/t3-acp-*' -name 't3-acp-*' \) 2>/dev/null) || true # one may end while we look
     while IFS= read -r d; do
       [[ -n $d ]] || continue
       if [[ ${d##*/} == t3-acp-* ]]; then
@@ -457,8 +463,7 @@ try:
     assert type(c) is list
     seen = {x["id"] for x in c}
     assert seen and len(seen) == len(c) and seen <= set(ids)
-    if argc == "1":
-        assert seen == set(ids)
+    assert seen >= set(ids) - (set(advisory.split()) if argc != "1" else set())
     assert all(type(x["ok"]) is bool and type(x["detail"]) is str for x in c)
     assert type(d["ok"]) is bool and d["ok"] == all(x["ok"] for x in c)
     boot_ok = all(x["ok"] for x in c if x["id"] not in advisory.split())
