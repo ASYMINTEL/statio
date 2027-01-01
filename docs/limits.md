@@ -67,16 +67,16 @@ The short list is in the [README](../README.md#know-before-you-install).
 - The limit applies to `t3code-*.scope` and `tmux-spawn-*.scope` for every user.
   It covers T3 Code agents launched in their own matching scope and tmux panes
   launched in a matching scope by a server that can reach the user manager.
-  ACP agents inside `t3code.service` are outside Statio's limits. The check counts
-  their `t3-acp-*` cgroups. tmux jobs from `run-shell`, `pipe-pane` and `if-shell`
-  run outside the pane scopes.
+  ACP agents, which T3 Code runs inside its own service (`t3code.service`), have no
+  limit from Statio. The check counts their `t3-acp-*` cgroups but does not fail.
+  tmux jobs from `run-shell`, `pipe-pane` and `if-shell` run outside the pane scopes.
 - Programs started straight from SSH or a desktop terminal, containers, and services
   of your own are outside these scope limits. `statio unit` can print a limited service.
 - At the cap the kernel can stop a process in the scope, including the agent or a
   build it started. Statio sets `OOMPolicy=continue`, which overrides T3 Code's
   `OOMPolicy=stop` and leaves the rest of the scope running.
-- The limit is for each agent. Several large agents together can still fill the RAM; then
-  systemd-oomd, or the kernel, has to step in.
+- The limit is for each matching scope. Several large agents together can still fill the
+  RAM; then systemd-oomd, or the kernel, has to step in.
 - It stops accidents, not attacks: a program running as you can lift its own limit.
 - Files in `/tmp` count toward the agent that wrote them while `/tmp` is in RAM.
 - A user manager reload can apply a limit to already running scopes. On Arch, a
@@ -89,9 +89,14 @@ The short list is in the [README](../README.md#know-before-you-install).
   user's manager search path and verifies both caps against MemTotal. Under
   `--root` it uses systemd's default search paths with the target user's home and
   runtime UID from the target passwd file when available. The check fails if it
-  cannot read the effective drop-ins or the live caps. It follows a drop-in that is
-  a link, except under `--root`, where it fails. Edits to Statio's own file
-  produce a CONFLICT on uninstall.
+  cannot read the effective drop-ins or the live caps. On a live system it follows a
+  drop-in that is a link and reads the file it points to; under `--root` it refuses
+  the link and fails. A link to `/dev/null` counts as an empty file in both cases.
+  Edits to Statio's own file produce a CONFLICT on uninstall.
+- The check can wrongly pass when a drop-in of yours sets a cap to `infinity` and the
+  file, or a later one, is written in a way systemd rejects but the check accepts.
+  Known cases: a share with a leading zero (`099%`), a non-breaking space around a
+  value, a file that starts with a byte order mark, and a line over 1 MiB.
 - `statio update` moves out of the pane's scope before it does anything, so the updater
   has no limit. If it cannot move, it stops and nothing is updated.
 

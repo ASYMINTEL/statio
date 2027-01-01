@@ -1,15 +1,16 @@
 # statio
 
 A small add-on that lets an Omarchy machine run unattended and be managed over SSH.
-It keeps the box awake, brings it back after a crash or a lost network, stops one runaway
-agent from using up its memory, and updates it with a rollback snapshot ready.
+It keeps the box awake, brings it back after a crash or a lost network, limits the memory of
+agents that run in their own scope, and updates it with a rollback snapshot ready.
 
 This is not an official Omarchy project. It is early software.
 
 **Untested on a real machine:** uninstall, rolling back an update, and recovering from a
 real network drop. These three have only been run in tests with a fake root and stubbed
-system commands. Keep another way into the box, such as a screen and keyboard, and read
-[what has been tested](#what-has-been-tested) before you rely on it.
+system commands. The memory limits, `/tmp` on disk and the CPU check have not been installed
+on a real machine either. Keep another way into the box, such as a screen and keyboard,
+and read [what has been tested](#what-has-been-tested) before you rely on it.
 
 ## What it changes
 
@@ -24,8 +25,9 @@ system commands. Keep another way into the box, such as a screen and keyboard, a
   connection to the box, or when that list cannot be read (docs/limits.md).
 - **Agent memory:** Statio caps T3 Code agents and tmux panes that run in their own
   `t3code-*.scope` or `tmux-spawn-*.scope` at 40% of RAM plus swap worth 20% of RAM.
-  ACP agents inside `t3code.service` and agents started straight from SSH are outside
-  these limits. The kernel can stop a process that exceeds its scope's cap.
+  ACP agents, which T3 Code runs inside its own service (`t3code.service`), have no limit
+  from Statio, and neither do agents started straight from SSH. The kernel can stop a
+  process that exceeds its scope's cap.
 - **Temp files:** On a stock setup, `/tmp` moves from RAM to disk after reboot and is
   emptied at each boot. Install detects an owner-configured `/tmp` and leaves it alone.
 - **CPU:** changes nothing. `statio check` says when a setting holds the CPU below its

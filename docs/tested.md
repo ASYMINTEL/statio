@@ -24,8 +24,10 @@ that started it went on. `systemd-tmpfiles` emptied a throwaway `/tmp` with `--b
 left it alone without. Those experiments predate the current drop-in check and
 runtime mask changes. The current revision has sandbox coverage for those changes.
 The drop-in check was also compared with a nested systemd 261 on 1200 random sets of limit
-files. It never passed a set that systemd left without a limit. It failed 61 sets with a
-link it could not read; systemd skips such a link.
+files. It never passed a set that systemd left without a limit. The two disagreed on 61
+sets, all with a broken or unreadable link: the check fails on such a link, systemd skips
+it. Some hand-written values outside those sets can still pass wrongly
+([limits](limits.md#agent-memory)).
 
 Reported by the owner of that machine, not a recorded test: the power button powers it
 off. It also starts by itself when power returns; that is a firmware setting, not something
